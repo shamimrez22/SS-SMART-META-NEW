@@ -1312,6 +1312,79 @@ export default function App() {
   const [directoryHandle, setDirectoryHandle] = useState<any>(null);
   const directoryHandleRef = useRef<any>(null);
   const [folderName, setFolderName] = useState<string>('');
+
+  // Persist FileSystemDirectoryHandle in IndexedDB so folder location is remembered across reloads / NEW TAB without re-asking!
+  const saveDirHandleToIdb = async (handle: any) => {
+    if (!handle || typeof indexedDB === 'undefined') return;
+    try {
+      const req = indexedDB.open('ss_smart_meta_handles_db', 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('handles')) {
+          db.createObjectStore('handles');
+        }
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction('handles', 'readwrite');
+          tx.objectStore('handles').put(handle, 'lastDirHandle');
+        } catch {}
+      };
+    } catch {}
+  };
+
+  const loadDirHandleFromIdb = async (): Promise<any> => {
+    if (typeof indexedDB === 'undefined') return null;
+    return new Promise((resolve) => {
+      try {
+        const req = indexedDB.open('ss_smart_meta_handles_db', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('handles')) {
+            db.createObjectStore('handles');
+          }
+        };
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (!db.objectStoreNames.contains('handles')) {
+              resolve(null);
+              return;
+            }
+            const tx = db.transaction('handles', 'readonly');
+            const getReq = tx.objectStore('handles').get('lastDirHandle');
+            getReq.onsuccess = () => resolve(getReq.result || null);
+            getReq.onerror = () => resolve(null);
+          } catch {
+            resolve(null);
+          }
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  };
+
+  useEffect(() => {
+    if (isInIframeSafe()) return;
+    loadDirHandleFromIdb().then(async (savedDir) => {
+      if (!savedDir || directoryHandleRef.current) return;
+      try {
+        if (typeof savedDir.queryPermission === 'function') {
+          const qp = await savedDir.queryPermission({ mode: 'readwrite' });
+          if (qp === 'granted') {
+            directoryHandleRef.current = savedDir;
+            (window as any).__ss_active_dir = savedDir;
+            setDirectoryHandle(savedDir);
+            setFolderName((prev) => prev || savedDir.name || '');
+          }
+        }
+      } catch {}
+    }).catch(() => {});
+  }, []);
+
   const [apiStatus, setApiStatus] = useState<ApiStatus>({});
   const [isEmbedModalOpen, setIsEmbedModalOpen] = useState(false);
   const [embedPopup, setEmbedPopup] = useState<{
@@ -1664,26 +1737,25 @@ export default function App() {
       }
     }
     if (handlesToRequest.length === 0) return false;
-    // Check existing permissions in parallel, then request ungranted handles concurrently in the same user activation turn
-    const statuses = await Promise.all(
-      handlesToRequest.map(async (h) => {
-        try {
-          return typeof h.queryPermission === 'function'
-            ? await h.queryPermission({ mode: 'readwrite' })
-            : 'granted';
-        } catch {
-          return 'prompt';
+    // Request permissions sequentially (Chrome only permits ONE active permission dialog at a time; parallel calls throw NotAllowedError on handles 2..N)
+    let grantedAny = false;
+    for (const h of handlesToRequest) {
+      try {
+        const q = typeof h.queryPermission === 'function'
+          ? await h.queryPermission({ mode: 'readwrite' })
+          : 'granted';
+        if (q === 'granted') {
+          grantedAny = true;
+          continue;
         }
-      })
-    );
-    const needGrant = handlesToRequest.filter((_, idx) => statuses[idx] !== 'granted');
-    let grantedAny = statuses.some(s => s === 'granted');
-    if (needGrant.length > 0) {
-      const results = await Promise.allSettled(
-        needGrant.map((h) => h.requestPermission({ mode: 'readwrite' }))
-      );
-      if (results.some(r => r.status === 'fulfilled' && r.value === 'granted')) {
-        grantedAny = true;
+        const res = await h.requestPermission({ mode: 'readwrite' });
+        if (res === 'granted') {
+          grantedAny = true;
+        } else {
+          break;
+        }
+      } catch {
+        // Keep trying remaining handles in case one is already granted or from another origin
       }
     }
     return grantedAny;
@@ -1727,6 +1799,7 @@ export default function App() {
       (window as any).__ss_active_dir = dirHandle;
       setDirectoryHandle(dirHandle);
       setFolderName(dirHandle.name);
+      saveDirHandleToIdb(dirHandle);
 
       setIsLoadingFiles(true);
       const collectedFiles: File[] = [];
@@ -3743,19 +3816,73 @@ export default function App() {
       return;
     }
 
-    let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-    let anyFileHandle = candidateFiles.find(f => f.handle || fileHandlesRef.current[f.id])?.handle ||
-                        fileHandlesRef.current[candidateFiles[0]?.id];
+    const getAnyFileHandle = (list: StockMetadata[]) => {
+      for (const f of list) {
+        const h = f.handle || fileHandlesRef.current[f.id] || (fileObjectsRef.current[f.id] as any)?.handle;
+        if (h) return h;
+      }
+      return null;
+    };
+    const getAnyParentDir = (list: StockMetadata[]) => {
+      for (const f of list) {
+        const d = (f as any).parentDirHandle || (fileObjectsRef.current[f.id] as any)?.parentDirHandle;
+        if (d) return d;
+      }
+      return null;
+    };
 
-    // If neither directory handle nor file handle is connected yet, and we are in a top-level tab, connect folder right now while preserving all generated metadata
+    let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(candidateFiles);
+    let anyFileHandle = getAnyFileHandle(candidateFiles);
+
+    // If no handle in memory yet (e.g. after reload or NEW TAB sync), check IndexedDB for the last connected folder handle FIRST
+    // so we can re-use it without ever opening the OS Folder Location picker again!
+    if (!activeDir && !anyFileHandle && !isInIframeSafe()) {
+      const persistedDir = await loadDirHandleFromIdb();
+      if (persistedDir) {
+        try {
+          const qp = typeof persistedDir.queryPermission === 'function'
+            ? await persistedDir.queryPermission({ mode: 'readwrite' })
+            : 'granted';
+          let ok = qp === 'granted';
+          if (!ok && typeof persistedDir.requestPermission === 'function') {
+            ok = (await persistedDir.requestPermission({ mode: 'readwrite' })) === 'granted';
+          }
+          if (ok) {
+            // Verify at least one candidate file exists in this persisted folder
+            let foundMatchInPersisted = false;
+            for (const cf of candidateFiles.slice(0, 5)) {
+              const tryNames = [cf.originalFilename, (cf as any).initialDiskFilename, (cf as any).currentDiskFilename, cf.filename].filter(Boolean) as string[];
+              for (const nm of tryNames) {
+                try {
+                  const fh = await persistedDir.getFileHandle(nm);
+                  if (fh) {
+                    foundMatchInPersisted = true;
+                    break;
+                  }
+                } catch {}
+              }
+              if (foundMatchInPersisted) break;
+            }
+            if (foundMatchInPersisted) {
+              activeDir = persistedDir;
+              directoryHandleRef.current = persistedDir;
+              (window as any).__ss_active_dir = persistedDir;
+              setDirectoryHandle(persistedDir);
+              setFolderName(persistedDir.name || '');
+            }
+          }
+        } catch {}
+      }
+    }
+
+    // Only open OS Folder Picker if NEITHER a folder handle NOR any file handle exists at all
     if (!activeDir && !anyFileHandle && !fsApiBlocked && !isInIframeSafe() && typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
       await handleDirectorySelect(type);
-      activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+      activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(filesRef.current);
       // Re-read filesRef.current so newly attached handles from handleDirectorySelect are used!
       sourceFiles = (filesRef.current && filesRef.current.length > 0) ? filesRef.current : files;
       candidateFiles = filterByType(sourceFiles);
-      anyFileHandle = candidateFiles.find(f => f.handle || fileHandlesRef.current[f.id])?.handle ||
-                      fileHandlesRef.current[candidateFiles[0]?.id];
+      anyFileHandle = getAnyFileHandle(candidateFiles);
       // If Desktop/Downloads permission modal opened (no handle yet), wait for user's 1-click file selection which will auto-resume handleEmbed
       if (!activeDir && !anyFileHandle) {
         return;
@@ -4410,6 +4537,7 @@ export default function App() {
           directoryHandleRef.current = h;
           if (typeof window !== 'undefined') (window as any).__ss_active_dir = h;
           setFolderName(h.name);
+          saveDirHandleToIdb(h);
           await scanDroppedDir(h, 0);
         }
       } catch {}
@@ -4992,13 +5120,6 @@ export default function App() {
                     >
                       📂 এই ফোল্ডারের সব মেইন ফাইল একসাথে সিলেক্ট করুন (Ctrl+A -&gt; Open)
                     </button>
-                    <label
-                      htmlFor="folder-upload"
-                      onClick={() => setErrorModal(prev => ({ ...prev, isOpen: false }))}
-                      className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-black uppercase tracking-wider rounded-sm transition-all shadow-lg text-center cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      📂 পুরো ফোল্ডারের সব ফাইল এক ক্লিকে টেবিলে লোড করুন (Load Folder)
-                    </label>
                     <button
                       type="button"
                       onClick={() => {
