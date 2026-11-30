@@ -872,11 +872,11 @@ function isBarcodeOrCorrupted(rgba: Uint8ClampedArray | Uint8Array, width: numbe
   }
 
   // Extreme vertical barcode / picket-fence artifact:
-  // Heavy horizontal oscillating stripes with almost 0 vertical change
+  // Heavy horizontal oscillating stripes with much lower vertical change (e.g. stride mismatch or wrong samplesPerPixel)
   if (totalSamples > 0) {
     const horizRatio = horizontalFlips / totalSamples;
     const vertRatio = verticalFlips / totalSamples;
-    if (horizRatio > 0.45 && vertRatio < 0.05) {
+    if ((horizRatio > 0.45 && vertRatio < 0.08) || (horizRatio > 0.35 && horizRatio > vertRatio * 3.5)) {
       return true;
     }
   }
@@ -1048,6 +1048,116 @@ export async function renderSvgToDataUrl(file: File): Promise<string | undefined
   }
 }
 
+/**
+ * Robust TIFF-to-RGBA8 decoder that fixes UTIF.toRGBA8 bugs on Adobe Illustrator DOS-EPS TIFF previews:
+ * - Grayscale + Alpha (intp 0/1 with SamplesPerPixel >= 2, which UTIF misreads as 1-byte/px causing 1px vertical zebra stripes & 2x stretch)
+ * - PlanarConfiguration = 2 (separate R/G/B or Gray/Alpha planes)
+ * - Sub-8-bit Palette images (1-bit, 2-bit, 4-bit indexed color)
+ * - Transparent RGBA composited cleanly onto a white artboard background
+ */
+function decodeTiffIfdToRgba(ifd: any): Uint8Array | null {
+  if (!ifd || !ifd.data || !ifd.width || !ifd.height) return null;
+  const w: number = ifd.width;
+  const h: number = ifd.height;
+  const area = w * h;
+  const data: Uint8Array = ifd.data;
+  const intp: number = ifd.t262 ? ifd.t262[0] : 2;
+  const bpsArr: number[] = Array.isArray(ifd.t258) ? ifd.t258 : [8];
+  const bps: number = bpsArr[0] || 8;
+  const spp: number = ifd.t277 ? ifd.t277[0] : (bpsArr.length || 1);
+  const planar: number = ifd.t284 ? ifd.t284[0] : 1;
+
+  // 1. Grayscale + Alpha (WhiteIsZero = 0 or BlackIsZero = 1 with SamplesPerPixel >= 2)
+  if ((intp === 0 || intp === 1) && spp >= 2 && (bps === 8 || bps === 16)) {
+    const out = new Uint8Array(area * 4);
+    const step = bps === 16 ? 2 : 1;
+    if (planar === 2 && data.length >= area * 2 * step) {
+      const planeSize = area * step;
+      for (let i = 0; i < area; i++) {
+        let g = data[i * step];
+        const a = data[planeSize + i * step] / 255;
+        if (intp === 0) g = 255 - g;
+        const c = Math.round(g * a + 255 * (1 - a));
+        const qi = i << 2;
+        out[qi] = out[qi + 1] = out[qi + 2] = c;
+        out[qi + 3] = 255;
+      }
+      return out;
+    } else if (data.length >= area * spp * step) {
+      const stride = spp * step;
+      for (let i = 0; i < area; i++) {
+        const si = i * stride;
+        let g = data[si];
+        const a = data[si + step] / 255;
+        if (intp === 0) g = 255 - g;
+        const c = Math.round(g * a + 255 * (1 - a));
+        const qi = i << 2;
+        out[qi] = out[qi + 1] = out[qi + 2] = c;
+        out[qi + 3] = 255;
+      }
+      return out;
+    }
+  }
+
+  // 2. Planar RGB / RGBA (PlanarConfiguration = 2, Photometric = 2)
+  if (intp === 2 && planar === 2 && bps === 8 && spp >= 3 && data.length >= area * 3) {
+    const out = new Uint8Array(area * 4);
+    const hasAlpha = spp >= 4 && data.length >= area * 4;
+    for (let i = 0; i < area; i++) {
+      const r = data[i];
+      const g = data[area + i];
+      const b = data[area * 2 + i];
+      const a = hasAlpha ? data[area * 3 + i] / 255 : 1;
+      const qi = i << 2;
+      out[qi] = Math.round(r * a + 255 * (1 - a));
+      out[qi + 1] = Math.round(g * a + 255 * (1 - a));
+      out[qi + 2] = Math.round(b * a + 255 * (1 - a));
+      out[qi + 3] = 255;
+    }
+    return out;
+  }
+
+  // 3. Sub-8-bit Palette (Photometric = 3, bps = 1, 2, or 4)
+  if (intp === 3 && (bps === 1 || bps === 2 || bps === 4) && ifd.t320) {
+    const map = ifd.t320;
+    const colors = 1 << bps;
+    const bpl = Math.ceil((w * bps) / 8);
+    const out = new Uint8Array(area * 4);
+    const mask = (1 << bps) - 1;
+    for (let y = 0; y < h; y++) {
+      const rowOff = y * bpl;
+      const io = y * w;
+      for (let x = 0; x < w; x++) {
+        const bitPos = x * bps;
+        const byteVal = data[rowOff + (bitPos >> 3)] || 0;
+        const shift = 8 - bps - (bitPos & 7);
+        const idx = (byteVal >> shift) & mask;
+        const qi = (io + x) << 2;
+        out[qi] = (map[idx] || 0) >> 8;
+        out[qi + 1] = (map[colors + idx] || 0) >> 8;
+        out[qi + 2] = (map[colors * 2 + idx] || 0) >> 8;
+        out[qi + 3] = 255;
+      }
+    }
+    return out;
+  }
+
+  // 4. Standard UTIF.toRGBA8 + composite any alpha pixels onto crisp white background
+  const rgba = UTIF.toRGBA8(ifd);
+  if (!rgba) return null;
+  for (let i = 0; i < rgba.length; i += 4) {
+    const a = rgba[i + 3];
+    if (a < 255) {
+      const alpha = a / 255;
+      rgba[i] = Math.round(rgba[i] * alpha + 255 * (1 - alpha));
+      rgba[i + 1] = Math.round(rgba[i + 1] * alpha + 255 * (1 - alpha));
+      rgba[i + 2] = Math.round(rgba[i + 2] * alpha + 255 * (1 - alpha));
+      rgba[i + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
 export async function extractEpsThumbnail(file: File, forAi: boolean = false): Promise<string | undefined> {
   const cacheKey = `${file.name}_${file.size}_${file.lastModified}`;
   if (epsThumbnailCache.has(cacheKey)) {
@@ -1137,10 +1247,11 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
             const tiffBuf = await file.slice(tiffOffset, tiffOffset + tiffLength).arrayBuffer();
             const ifds = UTIF.decode(tiffBuf);
             if (ifds && ifds.length > 0) {
-              UTIF.decodeImage(tiffBuf, ifds[0]);
-              const rgba = UTIF.toRGBA8(ifds[0]);
-              const width = ifds[0].width;
-              const height = ifds[0].height;
+              const ifd: any = ifds[0];
+              UTIF.decodeImage(tiffBuf, ifd);
+              const width = ifd.width;
+              const height = ifd.height;
+              const rgba = decodeTiffIfdToRgba(ifd);
               if (width > 0 && height > 0 && rgba) {
                 if (!isBarcodeOrCorrupted(rgba, width, height)) {
                   const canvas = document.createElement('canvas');
@@ -1148,9 +1259,11 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
                   canvas.height = height;
                   const ctx = canvas.getContext('2d');
                   if (ctx) {
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, width, height);
                     const imgData = new ImageData(new Uint8ClampedArray(rgba), width, height);
                     ctx.putImageData(imgData, 0, 0);
-                    const tiffData = canvas.toDataURL('image/jpeg', 0.88);
+                    const tiffData = canvas.toDataURL('image/jpeg', 0.92);
                     epsThumbnailCache.set(cacheKey, tiffData);
                     return tiffData;
                   }

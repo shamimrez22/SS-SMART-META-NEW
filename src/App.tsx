@@ -1920,22 +1920,16 @@ export default function App() {
       const handlesMap: Record<string, any> = {};
       const filesByNameMap = new Map<string, { file: File; handle: any }>();
 
-      // Request readwrite permissions on ALL picked handles concurrently FIRST (before any getFile await consumes user activation!)
+      // Request readwrite permissions RIGHT AT UPLOAD TIME before awaiting getFile() so Embed never needs to re-ask!
       try {
-        const permStates = await Promise.all(
-          fileHandles.map(async (fh: any) => {
-            try {
-              return typeof fh.queryPermission === 'function'
-                ? await fh.queryPermission({ mode: 'readwrite' })
-                : 'granted';
-            } catch {
-              return 'prompt';
+        for (const fh of fileHandles) {
+          if (typeof fh.queryPermission === 'function') {
+            const qp = await fh.queryPermission({ mode: 'readwrite' });
+            if (qp !== 'granted' && typeof fh.requestPermission === 'function') {
+              const res = await fh.requestPermission({ mode: 'readwrite' });
+              if (res !== 'granted') break;
             }
-          })
-        );
-        const ungranted = fileHandles.filter((_: any, i: number) => permStates[i] !== 'granted' && typeof fileHandles[i].requestPermission === 'function');
-        if (ungranted.length > 0) {
-          await Promise.allSettled(ungranted.map((fh: any) => fh.requestPermission({ mode: 'readwrite' })));
+          }
         }
       } catch {}
 
@@ -4145,6 +4139,30 @@ export default function App() {
       }
     }
 
+    // Map companion preview images (JPG/JPEG/PNG) by lowercase stem so paired EPS vectors get instant, razor-sharp previews
+    const companionImgByStem = new Map<string, File>();
+    for (const f of filesToProcess) {
+      const { kind, ext } = detectType(f);
+      if (kind === 'image' && ['jpg', 'jpeg', 'png', 'webp'].includes(ext)) {
+        const stem = f.name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
+        if (stem && !companionImgByStem.has(stem)) {
+          companionImgByStem.set(stem, f);
+        }
+      }
+    }
+    for (const existing of filesRef.current) {
+      const eExt = (existing.fileType || existing.filename.split('.').pop() || '').toLowerCase();
+      if (['jpg', 'jpeg', 'png', 'webp'].includes(eExt)) {
+        const fObj = fileObjectsRef.current[existing.id];
+        if (fObj) {
+          const stem = (existing.originalFilename || existing.filename).replace(/\.[^/.]+$/, '').toLowerCase().trim();
+          if (stem && !companionImgByStem.has(stem)) {
+            companionImgByStem.set(stem, fObj);
+          }
+        }
+      }
+    }
+
     const totalCount = filesToProcess.length;
     setIsLoadingFiles(true);
 
@@ -4219,13 +4237,25 @@ export default function App() {
           }
         }).catch(() => {});
       } else if (isVec && ext !== 'svg') {
-        enqueueAssetThumbnail(() => extractEpsThumbnail(file, false)).then(thumb => {
-          if (thumb) {
-            setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: thumb } : item));
-            const target = filesRef.current.find(item => item.id === id);
-            if (target) target.previewUrl = thumb;
-          }
-        }).catch(() => {});
+        const vecStem = file.name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
+        const pairedImg = companionImgByStem.get(vecStem);
+        if (pairedImg) {
+          enqueueMemoryThumbnail(pairedImg).then(memThumb => {
+            if (memThumb) {
+              setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: memThumb } : item));
+              const target = filesRef.current.find(item => item.id === id);
+              if (target) target.previewUrl = memThumb;
+            }
+          }).catch(() => {});
+        } else {
+          enqueueAssetThumbnail(() => extractEpsThumbnail(file, false)).then(thumb => {
+            if (thumb) {
+              setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: thumb } : item));
+              const target = filesRef.current.find(item => item.id === id);
+              if (target) target.previewUrl = thumb;
+            }
+          }).catch(() => {});
+        }
       }
 
       return { item, file, id };
@@ -4331,6 +4361,44 @@ export default function App() {
     const droppedDirFiles: File[] = [];
     const resolvedHandles = await Promise.all(handlePromises);
 
+    const scanDroppedDir = async (dirH: any, depth: number = 0) => {
+      if (depth > 4) return;
+      try {
+        for await (const entry of dirH.values()) {
+          if (entry.kind === 'file') {
+            const lowerName = (entry.name || '').toLowerCase();
+            if (lowerName === 'desktop.ini' || lowerName === 'thumbs.db' || lowerName === '.ds_store' || lowerName.endsWith('.crswap')) continue;
+            try {
+              const df = await entry.getFile();
+              (df as any).handle = entry;
+              (df as any).parentDirHandle = dirH;
+              handlesMap[df.name] = entry;
+              handlesMap[df.name.toLowerCase()] = entry;
+              droppedDirFiles.push(df);
+            } catch {}
+          } else if (entry.kind === 'directory' && depth < 4) {
+            const subName = (entry.name || '').toLowerCase();
+            if (!subName.startsWith('.')) {
+              await scanDroppedDir(entry, depth + 1);
+            }
+          }
+        }
+      } catch {}
+    };
+
+    // Request readwrite permissions RIGHT AT DROP/UPLOAD TIME so Embed works immediately with zero extra permission prompt!
+    for (const h of resolvedHandles) {
+      if (!h) continue;
+      try {
+        if (typeof h.queryPermission === 'function') {
+          const qp = await h.queryPermission({ mode: 'readwrite' });
+          if (qp !== 'granted' && typeof h.requestPermission === 'function') {
+            await h.requestPermission({ mode: 'readwrite' });
+          }
+        }
+      } catch {}
+    }
+
     for (const h of resolvedHandles) {
       if (!h) continue;
       try {
@@ -4342,18 +4410,7 @@ export default function App() {
           directoryHandleRef.current = h;
           if (typeof window !== 'undefined') (window as any).__ss_active_dir = h;
           setFolderName(h.name);
-          try {
-            for await (const entry of h.values()) {
-              if (entry.kind === 'file') {
-                const df = await entry.getFile();
-                (df as any).handle = entry;
-                (df as any).parentDirHandle = h;
-                handlesMap[df.name] = entry;
-                handlesMap[df.name.toLowerCase()] = entry;
-                droppedDirFiles.push(df);
-              }
-            }
-          } catch {}
+          await scanDroppedDir(h, 0);
         }
       } catch {}
     }
