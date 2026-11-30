@@ -3627,21 +3627,13 @@ export default function App() {
             const fpTitle = trimFpTitle(f.title || '', f.filename || f.originalFilename || 'design');
             const fpTags = sanitizeFreepikTags(f.keywords || '', fpTitle, isVector(f));
             const rawNames = [
-              f.filename,
               (f as any).currentDiskFilename,
+              f.filename,
               f.originalFilename,
               (f as any).initialDiskFilename
             ].filter((n): n is string => Boolean(n && String(n).trim()));
 
-            const namesToMatch: string[] = [...rawNames];
-            // For vector files (.eps/.ai/.svg), also include matching .jpg companion preview filename
             for (const fn of rawNames) {
-              if (/\.(eps|ai|svg)$/i.test(fn.trim())) {
-                namesToMatch.push(fn.trim().replace(/\.(eps|ai|svg)$/i, '.jpg'));
-              }
-            }
-
-            for (const fn of namesToMatch) {
               const cleanFn = String(fn).replace(/["'\r\n]/g, '').trim();
               if (!cleanFn) continue;
               const key = cleanFn.toLowerCase();
@@ -3650,8 +3642,7 @@ export default function App() {
               freepikRows.push({
                 'filename': cleanFn,
                 'title': fpTitle,
-                'tags': fpTags,
-                'keywords': fpTags
+                'tags': fpTags
               });
             }
           }
@@ -3835,9 +3826,9 @@ export default function App() {
         content = lines.join('\n');
       } else if (format === 'freepik') {
         // Strict Freepik Contributor CSV serializer:
-        // - Header: filename,title,tags,keywords (exact lowercase, zero BOM, pure LF \n)
-        // - Filename unquoted unless comma/quote present; tags & keywords always RFC-4180 double-quoted
-        const fpLines: string[] = ['filename,title,tags,keywords'];
+        // - Exact 3-column header: filename,title,tags (zero BOM, pure LF \n, no extra 'keywords' warning)
+        // - Filename unquoted unless comma/quote present; tags always RFC-4180 double-quoted
+        const fpLines: string[] = ['filename,title,tags'];
         const csvQuoteIfNeeded = (val: string) =>
           (val.includes(',') || val.includes('"') || val.includes('\n') || val.includes('\r'))
             ? `"${val.replace(/"/g, '""')}"`
@@ -3847,9 +3838,9 @@ export default function App() {
           const fn = String(item.filename || '').replace(/[\r\n]+/g, '').trim();
           if (!fn) continue;
           const title = String(item.title || '').replace(/[\r\n]+/g, ' ').trim();
-          const tags = String(item.tags || item.keywords || '').replace(/[\r\n]+/g, ' ').trim();
+          const tags = String(item.tags || '').replace(/[\r\n]+/g, ' ').trim();
           const quotedTags = `"${tags.replace(/"/g, '""')}"`;
-          fpLines.push(`${csvQuoteIfNeeded(fn)},${csvQuoteIfNeeded(title)},${quotedTags},${quotedTags}`);
+          fpLines.push(`${csvQuoteIfNeeded(fn)},${csvQuoteIfNeeded(title)},${quotedTags}`);
         }
         content = fpLines.join('\n');
       } else {
