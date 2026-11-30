@@ -2142,7 +2142,7 @@ export default function App() {
         if (entry.kind === 'file') {
           const file = await entry.getFile();
           const ext = file.name.split('.').pop()?.toLowerCase() || '';
-          if (['png', 'eps', 'mp4', 'mov'].includes(ext)) {
+          if (['jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff', 'eps', 'ai', 'svg', 'psd', 'psb', 'mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext)) {
             const id = Math.random().toString(36).substr(2, 9);
             newFileObjects[id] = file;
             newItems.push({
@@ -3397,12 +3397,19 @@ export default function App() {
       const typeExt = (f.fileType || '').toLowerCase();
       return ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(nameExt) || ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv', 'video', 'footage'].includes(typeExt);
     };
-    const modeScopedFiles = files.filter(f => {
-      if (mode === 'all') return true;
-      if (mode === 'vector') return isVector(f);
-      if (mode === 'video') return isVideo(f);
-      return !isVector(f) && !isVideo(f);
-    });
+    const isPsd = (f: StockMetadata) => {
+      const nameExt = (f.filename || f.originalFilename || '').split('.').pop()?.toLowerCase() || '';
+      const typeExt = (f.fileType || '').toLowerCase();
+      return ['psd', 'psb'].includes(nameExt) || ['psd', 'psb'].includes(typeExt);
+    };
+    // Freepik & All-Files CSVs always apply universally to ALL loaded file types (photo, vector, PSD, video)
+    const modeScopedFiles = (format === 'freepik' || format === 'all_files' || format === 'master_all' || exportAll || mode === 'all')
+      ? files
+      : files.filter(f => {
+          if (mode === 'vector') return isVector(f);
+          if (mode === 'video') return isVideo(f);
+          return !isVector(f) && !isVideo(f);
+        });
 
     let targetFiles: StockMetadata[] = [];
     if (exportAll || format === 'all_files' || format === 'master_all') {
@@ -3410,7 +3417,7 @@ export default function App() {
     } else {
       targetFiles = modeScopedFiles.filter(f => f.status === 'completed' || f.status === 'saved' || f.title || f.keywords);
       if (targetFiles.length === 0) {
-        targetFiles = modeScopedFiles; // fallback to all mode files
+        targetFiles = modeScopedFiles; // fallback to all scoped files
       }
     }
 
@@ -3557,11 +3564,10 @@ export default function App() {
           break;
 
         case 'freepik': {
-          // Strict Freepik Contributor CSV template:
-          // - Exact lowercase headers: filename,title,tags,keywords (Freepik reads 'tags', with 'keywords' fallback)
-          // - Pure UTF-8 without BOM, LF (\n) line endings (prevents trailing \r on last header)
+          // Strict Freepik Contributor CSV template for ALL asset types (Photo, Vector, PSD, Video):
+          // - Exact 3-column lowercase header: filename,title,tags
+          // - Pure UTF-8 without BOM, LF (\n) line endings (zero warnings on Freepik Import)
           // - Title strictly 5-100 chars, Tags strictly 5-50 clean comma-separated terms
-          // - Includes current, disk & original filenames (plus companion .jpg stem for vectors) for 100% match
           const freepikRows: Record<string, string>[] = [];
           const seenFpNames = new Set<string>();
 
@@ -3581,7 +3587,11 @@ export default function App() {
             return (sp >= 50 ? cut.slice(0, sp) : cut).replace(/[,;:\-–—]+$/, '').trim();
           };
 
-          const sanitizeFreepikTags = (rawKeywords: string, fallbackTitle: string, isVec: boolean): string => {
+          const sanitizeFreepikTags = (
+            rawKeywords: string,
+            fallbackTitle: string,
+            assetKind: 'vector' | 'video' | 'psd' | 'photo'
+          ): string => {
             const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'your', 'about', 'universal', 'marketplace', 'commercial', 'concept']);
             const seenLower = new Set<string>();
             const tags: string[] = [];
@@ -3611,9 +3621,14 @@ export default function App() {
               });
             }
             if (tags.length < 5) {
-              const defaults = isVec
-                ? ['vector', 'illustration', 'graphic', 'design', 'icon', 'isolated', 'symbol']
-                : ['photo', 'image', 'design', 'background', 'modern', 'creative', 'visual'];
+              const defaults =
+                assetKind === 'vector'
+                  ? ['vector', 'illustration', 'graphic', 'design', 'icon', 'isolated', 'symbol']
+                  : assetKind === 'video'
+                    ? ['video', 'footage', 'motion', 'clip', 'cinematic', 'scene', 'background']
+                    : assetKind === 'psd'
+                      ? ['psd', 'template', 'mockup', 'editable', 'layered', 'design', 'graphic']
+                      : ['photo', 'image', 'photography', 'background', 'modern', 'creative', 'visual'];
               for (const d of defaults) {
                 if (tags.length >= 5) break;
                 pushTag(d);
@@ -3625,7 +3640,14 @@ export default function App() {
 
           for (const f of targetFiles) {
             const fpTitle = trimFpTitle(f.title || '', f.filename || f.originalFilename || 'design');
-            const fpTags = sanitizeFreepikTags(f.keywords || '', fpTitle, isVector(f));
+            const assetKind: 'vector' | 'video' | 'psd' | 'photo' = isVector(f)
+              ? 'vector'
+              : isVideo(f)
+                ? 'video'
+                : isPsd(f)
+                  ? 'psd'
+                  : 'photo';
+            const fpTags = sanitizeFreepikTags(f.keywords || '', fpTitle, assetKind);
             const rawNames = [
               (f as any).currentDiskFilename,
               f.filename,
@@ -4294,11 +4316,14 @@ export default function App() {
       if (['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(rawExt) || mime.startsWith('video/')) {
         return { kind: 'video', ext: rawExt || 'mp4' };
       }
+      if (['psd', 'psb'].includes(rawExt) || mime.includes('photoshop')) {
+        return { kind: 'image', ext: rawExt || 'psd' };
+      }
       if (['jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'heic', 'avif'].includes(rawExt) || mime.startsWith('image/')) {
         return { kind: 'image', ext: rawExt || 'jpg' };
       }
-      // If file has no recognized extension (e.g., Windows hidden extension or custom EPS), treat as EPS vector
-      return { kind: 'vector', ext: 'eps' };
+      // Preserve any other explicit extension; only default to EPS when Windows hid the extension
+      return rawExt ? { kind: 'image', ext: rawExt } : { kind: 'vector', ext: 'eps' };
     };
 
     let vCount = 0;
@@ -4386,11 +4411,12 @@ export default function App() {
       // Skip creating disk-backed blob: URLs for huge (>4MB) high-res images so Chrome doesn't decode 25+ 85MP bitmaps at once or lock files on Windows NTFS.
       // Instead, enqueueMemoryThumbnail generates tiny 160px JPEG thumbnails 2 at a time with zero RAM spike.
       let initialPreviewUrl: string | undefined = undefined;
-      if ((isImg && (ext === 'svg' || file.size <= 4 * 1024 * 1024)) || isVid) {
+      const isPsdFile = ext === 'psd' || ext === 'psb';
+      if ((isImg && !isPsdFile && (ext === 'svg' || file.size <= 4 * 1024 * 1024)) || isVid) {
         try {
           initialPreviewUrl = URL.createObjectURL(file);
         } catch {}
-      } else if (isVec) {
+      } else if (isVec || isPsdFile) {
         try {
           initialPreviewUrl = generateVectorArtboardThumbnail(displayFilename, '');
         } catch {}
@@ -4421,7 +4447,19 @@ export default function App() {
       }
 
       // Convert/generate lightweight in-memory thumbnails via throttled queue (2 concurrent) so Windows NTFS never locks the file and 85MP folders never freeze!
-      if (isImg && ext !== 'svg') {
+      if (isImg && isPsdFile) {
+        const psdStem = file.name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
+        const pairedImg = companionImgByStem.get(psdStem);
+        if (pairedImg) {
+          enqueueMemoryThumbnail(pairedImg).then(memThumb => {
+            if (memThumb) {
+              setFiles(prev => prev.map(it => it.id === id ? { ...it, previewUrl: memThumb } : it));
+              const target = filesRef.current.find(it => it.id === id);
+              if (target) target.previewUrl = memThumb;
+            }
+          }).catch(() => {});
+        }
+      } else if (isImg && ext !== 'svg') {
         enqueueMemoryThumbnail(file).then(memThumb => {
           if (memThumb) {
             if (initialPreviewUrl && initialPreviewUrl.startsWith('blob:')) {
