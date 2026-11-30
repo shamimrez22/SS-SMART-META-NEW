@@ -323,6 +323,65 @@ export function buildLocalSmartMetadata(filename: string, settings: any) {
   };
 }
 
+async function normalizeDataUrlToCleanJpeg(dataUrl: string, maxDim: number = 512, quality: number = 0.8): Promise<string> {
+  if (!dataUrl || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/') || dataUrl.startsWith('data:image/svg')) {
+    return '';
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return dataUrl;
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: string) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(''), 3500);
+    const img = new Image();
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        let w = img.naturalWidth || img.width || 0;
+        let h = img.naturalHeight || img.height || 0;
+        if (w < 4 || h < 4) {
+          finish('');
+          return;
+        }
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.max(1, Math.round((h * maxDim) / w));
+            w = maxDim;
+          } else {
+            w = Math.max(1, Math.round((w * maxDim) / h));
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const clean = canvas.toDataURL('image/jpeg', quality);
+          if (clean && clean.startsWith('data:image/jpeg;base64,') && clean.length > 200) {
+            finish(clean);
+            return;
+          }
+        }
+      } catch {}
+      finish('');
+    };
+    img.onerror = () => {
+      clearTimeout(timer);
+      finish('');
+    };
+    img.src = dataUrl;
+  });
+}
+
 export async function callServerGemini(
   file: File,
   settings: any,
@@ -393,15 +452,15 @@ export async function callServerGemini(
     }
   }
 
-  // Fallback: If file-based extraction was empty, use previewUrl if it is a valid image dataUrl or image blob
+  // Fallback: If file-based extraction was empty, use previewUrl if it is a valid raster image dataUrl or image blob (never SVG placeholder!)
   if (!base64 && previewUrl && typeof previewUrl === 'string') {
-    if (previewUrl.startsWith('data:image/')) {
+    if (previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg')) {
       base64 = previewUrl;
-    } else if (!isVideo) {
+    } else if (!isVideo && !previewUrl.startsWith('data:image/svg')) {
       try {
         const pRes = await fetch(previewUrl);
         const pBlob = await pRes.blob();
-        if (pBlob && pBlob.size > 100 && (pBlob.type?.startsWith('image/') || !pBlob.type)) {
+        if (pBlob && pBlob.size > 100 && (pBlob.type?.startsWith('image/') || !pBlob.type) && !pBlob.type?.includes('svg')) {
           base64 = await Promise.race([
             resizeImage(pBlob as File, 480, 480, 0.7),
             new Promise<string>((resolve) => setTimeout(() => resolve(''), 3000))
@@ -421,6 +480,15 @@ export async function callServerGemini(
     } catch {}
   }
 
+  // Always normalize extracted EPS/XMP/raster thumbnails into a clean, compact sRGB JPEG via canvas
+  // so Illustrator CMYK/malformed JPEGs or oversized 1200px renders NEVER trigger Gemini 400 INVALID_ARGUMENT!
+  if (base64 && base64.startsWith('data:image/')) {
+    const normalized = await normalizeDataUrlToCleanJpeg(base64, 512, 0.8);
+    base64 = normalized;
+  } else {
+    base64 = '';
+  }
+
   let epsInfo = '';
   if (isVector) {
     try {
@@ -436,7 +504,7 @@ export async function callServerGemini(
   }
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 35000);
+  const timeoutId = setTimeout(() => controller.abort(), 55000);
 
   if (signal) {
     if (signal.aborted) {
@@ -478,6 +546,10 @@ export async function callServerGemini(
   clearTimeout(timeoutId);
 
   if (res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error('Metadata API endpoint is unavailable on this static host. Please open the full server app URL.');
+    }
     const data = await res.json();
     if (data.success && data.metadata) {
       const rawTitle = String(data.metadata.title || '').trim();

@@ -1616,6 +1616,33 @@ export default function App() {
     });
   };
 
+  // Throttled queue (max 2 concurrent) for EPS Ghostscript & Video FFmpeg thumbnail extraction so 50+ EPS uploads never flood /api/render-eps
+  const assetThumbQueueRef = useRef<Array<{ run: () => Promise<string | undefined>; resolve: (url: string | undefined) => void }>>([]);
+  const activeAssetThumbWorkersRef = useRef(0);
+
+  const pumpAssetThumbnailQueue = () => {
+    while (activeAssetThumbWorkersRef.current < 2 && assetThumbQueueRef.current.length > 0) {
+      const task = assetThumbQueueRef.current.shift()!;
+      activeAssetThumbWorkersRef.current++;
+      task.run()
+        .then(res => task.resolve(res))
+        .catch(() => task.resolve(undefined))
+        .finally(() => {
+          setTimeout(() => {
+            activeAssetThumbWorkersRef.current = Math.max(0, activeAssetThumbWorkersRef.current - 1);
+            pumpAssetThumbnailQueue();
+          }, 40);
+        });
+    }
+  };
+
+  const enqueueAssetThumbnail = (run: () => Promise<string | undefined>): Promise<string | undefined> => {
+    return new Promise(resolve => {
+      assetThumbQueueRef.current.push({ run, resolve });
+      pumpAssetThumbnailQueue();
+    });
+  };
+
   const requestReadWriteOnHandles = async (dirHandle: any, items: StockMetadata[]) => {
     if (dirHandle && typeof dirHandle.queryPermission === 'function') {
       try {
@@ -2906,7 +2933,7 @@ export default function App() {
             await new Promise(r => setTimeout(r, 30));
 
             const timeoutPromise = new Promise((_, reject) => 
-              setTimeout(() => reject(new Error("Vision analysis timed out")), 45000)
+              setTimeout(() => reject(new Error("Vision analysis timed out")), 65000)
             );
             
             // Pass full apiConfig containing all 5 key slots and cancellation signal
@@ -2964,6 +2991,7 @@ export default function App() {
             const updatedMetadata = { 
               ...fileMetadata, 
               ...result, 
+              previewUrl: result.previewUrl || fileMetadata.previewUrl,
               keywords: cleanKw,
               originalFilename: fileMetadata.originalFilename || fileMetadata.filename,
               filename: newFilename,
@@ -3941,7 +3969,7 @@ export default function App() {
           }
         }).catch(() => {});
       } else if (isVid) {
-        extractVideoThumbnail(file).then(thumb => {
+        enqueueAssetThumbnail(() => extractVideoThumbnail(file)).then(thumb => {
           if (thumb) {
             if (initialPreviewUrl && initialPreviewUrl.startsWith('blob:')) {
               try { URL.revokeObjectURL(initialPreviewUrl); } catch {}
@@ -3952,7 +3980,7 @@ export default function App() {
           }
         }).catch(() => {});
       } else if (isVec && ext !== 'svg') {
-        extractEpsThumbnail(file, false).then(thumb => {
+        enqueueAssetThumbnail(() => extractEpsThumbnail(file, false)).then(thumb => {
           if (thumb) {
             setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: thumb } : item));
             const target = filesRef.current.find(item => item.id === id);

@@ -356,7 +356,7 @@ const TableRow = React.memo<TableRowProps>(({
       {/* Title */}
       <div 
         className={cn("w-[22%] truncate pr-2 hover:text-cyan-300 font-semibold", textClass, isErrorThis && "cursor-pointer hover:underline text-rose-300")} 
-        title={isErrorThis ? "Click to retry generating this file" : `${displayTitle} (Click to copy)`}
+        title={isErrorThis ? `Error: ${file.errorMessage || 'Generation failed'} — Click to retry` : `${displayTitle} (Click to copy)`}
         onClick={(e) => {
           if (isErrorThis) {
             e.stopPropagation();

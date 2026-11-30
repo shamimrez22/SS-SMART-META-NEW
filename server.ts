@@ -24,8 +24,30 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
+  // Concurrency semaphore for Ghostscript/ImageMagick EPS renders so bulk 50+ EPS uploads never saturate CPU or block /api/generate-metadata
+  let activeEpsRenders = 0;
+  const epsRenderQueue: Array<() => void> = [];
+  const acquireEpsRenderSlot = (): Promise<void> => {
+    if (activeEpsRenders < 2) {
+      activeEpsRenders++;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => {
+      epsRenderQueue.push(() => {
+        activeEpsRenders++;
+        resolve();
+      });
+    });
+  };
+  const releaseEpsRenderSlot = () => {
+    activeEpsRenders = Math.max(0, activeEpsRenders - 1);
+    const next = epsRenderQueue.shift();
+    if (next) next();
+  };
+
   // High-performance EPS/AI vector preview rendering endpoint supporting all MIME types & raw binary
   app.post("/api/render-eps", express.raw({ type: () => true, limit: "200mb" }), async (req, res) => {
+    await acquireEpsRenderSlot();
     let buffer: Buffer | null = null;
 
     if (Buffer.isBuffer(req.body) && req.body.length > 0) {
@@ -46,6 +68,7 @@ async function startServer() {
     }
 
     if (!buffer || buffer.length === 0) {
+      releaseEpsRenderSlot();
       return res.status(400).json({ error: { message: "Missing EPS data" } });
     }
 
@@ -370,6 +393,7 @@ async function startServer() {
       try {
         if (fs.existsSync(tempJpgPath)) await fs.promises.unlink(tempJpgPath);
       } catch {}
+      releaseEpsRenderSlot();
     }
   });
 
@@ -615,7 +639,10 @@ function normalizeGeminiModelName(rawModel?: string): string {
   if (m === 'gemini-3.1-flash-lite') {
     return 'gemini-3.1-flash-lite';
   }
-  // Map all other aliases (including gemini-3.8-flash, gemini-3.7-flash, gemini-3.6-flash, gemini-flash-latest) to verified fast gemini-2.5-flash
+  if (m === 'gemini-4-hydrogen') {
+    return 'gemini-4-hydrogen';
+  }
+  // Map all other aliases to verified fast gemini-2.5-flash
   return 'gemini-2.5-flash';
 }
 
@@ -1136,14 +1163,24 @@ function generateSmartFallbackMetadata(
         }
       }
 
-      // Strictly ensure cleanB64 is raw base64 data, NEVER a URL or blob URI
-      if (cleanB64.startsWith('blob:') || cleanB64.startsWith('http:') || cleanB64.includes('://')) {
+      // Strictly ensure cleanB64 is raw base64 raster image data (never SVG, URL, blob URI, or corrupt bytes)
+      if (
+        detectedMime.toLowerCase().includes('svg') ||
+        cleanB64.startsWith('blob:') ||
+        cleanB64.startsWith('http:') ||
+        cleanB64.includes('://')
+      ) {
         cleanB64 = '';
       } else {
         cleanB64 = cleanB64.replace(/[\r\n\t\s]+/g, '');
         if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64.slice(0, 100))) {
           cleanB64 = '';
         }
+      }
+
+      const allowedVisionMimes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/heic', 'image/heif']);
+      if (!allowedVisionMimes.has(detectedMime.toLowerCase())) {
+        detectedMime = 'image/jpeg';
       }
 
       const hasVisualData = Boolean(cleanB64 && cleanB64.length > 50);
@@ -1198,6 +1235,7 @@ Return ONLY valid JSON with keys:
 
       let response: any = null;
       let lastErr: any = null;
+      let dropImageForRetry = false;
 
       const tryGenerateAcrossPool = async (ignoreCooloff: boolean = false) => {
         for (const activeKey of keysToTry) {
@@ -1218,15 +1256,16 @@ Return ONLY valid JSON with keys:
             if (model.startsWith("gemini-2.5-")) {
               callConfig.thinkingConfig = { thinkingBudget: 0 };
             }
+            const activeParts = dropImageForRetry ? parts.filter(p => !p.inlineData) : parts;
             try {
               response = await Promise.race([
                 ai.models.generateContent({
                   model,
-                  contents: parts,
+                  contents: activeParts,
                   config: callConfig
                 }),
                 new Promise((_, reject) =>
-                  setTimeout(() => reject(new Error(`Model ${model} timed out after 10s`)), 10000)
+                  setTimeout(() => reject(new Error(`Model ${model} timed out after 22s`)), 22000)
                 )
               ]);
               if (response?.text) {
@@ -1237,7 +1276,41 @@ Return ONLY valid JSON with keys:
               lastErr = err;
               const errMsg = String(err?.message || err || '');
               const isQuotaError = err?.status === 429 || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('resource_exhausted') || errMsg.includes('quota') || errMsg.includes('exceeded your current quota');
-              const isAuthError = err?.status === 400 && errMsg.includes('API_KEY_INVALID') || err?.status === 401 || err?.status === 403 || errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('PERMISSION_DENIED');
+              const isAuthError = (err?.status === 400 && errMsg.includes('API_KEY_INVALID')) || err?.status === 401 || err?.status === 403 || errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid') || errMsg.includes('UNAUTHENTICATED') || errMsg.includes('PERMISSION_DENIED');
+              const isBadImageError = !isAuthError && (
+                err?.status === 400 ||
+                errMsg.includes('INVALID_ARGUMENT') ||
+                errMsg.includes('Unable to process input image') ||
+                errMsg.includes('Unsupported MIME') ||
+                errMsg.includes('Request payload size')
+              );
+
+              // If Gemini rejected the embedded image bytes (common with Illustrator CMYK/XMP EPS previews),
+              // immediately retry the SAME model & key using the rich filename + EPS metadata text prompt!
+              if (isBadImageError && !dropImageForRetry && parts.some(p => p.inlineData)) {
+                console.warn(`[API] Model ${model} rejected inlineData image (${errMsg.slice(0, 120)}), retrying with text/EPS context immediately.`);
+                dropImageForRetry = true;
+                try {
+                  const textOnlyParts = parts.filter(p => !p.inlineData);
+                  response = await Promise.race([
+                    ai.models.generateContent({
+                      model,
+                      contents: textOnlyParts,
+                      config: callConfig
+                    }),
+                    new Promise((_, reject) =>
+                      setTimeout(() => reject(new Error(`Model ${model} text-fallback timed out after 20s`)), 20000)
+                    )
+                  ]);
+                  if (response?.text) {
+                    lastWorkingGeminiKey = activeKey;
+                    return;
+                  }
+                } catch (fallbackErr: any) {
+                  lastErr = fallbackErr;
+                }
+                continue;
+              }
               
               if (isAuthError) {
                 console.warn(`[API] Gemini key auth error, cooling off key and rotating to next key in pool:`, errMsg.slice(0, 120));
@@ -1284,7 +1357,8 @@ Return ONLY valid JSON with keys:
       if (response?.text) {
         try {
           const raw = response.text.replace(/```json/gi, '').replace(/```/g, '').trim();
-          parsed = JSON.parse(raw);
+          const tmp = JSON.parse(raw);
+          parsed = Array.isArray(tmp) ? tmp[0] : tmp;
         } catch (jsonErr) {
           const match = response.text.match(/\{[\s\S]*\}/);
           if (match) {
