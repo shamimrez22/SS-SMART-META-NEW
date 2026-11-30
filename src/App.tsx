@@ -726,7 +726,7 @@ export default function App() {
     if (!loaded.keywordStyle) {
       loaded.keywordStyle = loaded.singleWordKeywords ? 'single' : 'mixed';
     }
-    const validGeminiModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite'];
+    const validGeminiModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview'];
     if (!loaded.aiModel || !validGeminiModels.includes(loaded.aiModel)) {
       loaded.aiModel = 'gemini-2.5-flash';
     }
@@ -1393,7 +1393,7 @@ export default function App() {
           }
         }
 
-        const validGeminiModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite'];
+        const validGeminiModels = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-flash-lite-preview'];
         const userSettingsRaw = localStorage.getItem('ai-metadata-pro-user-settings');
         if (userSettingsRaw) {
           const userSettings = JSON.parse(userSettingsRaw);

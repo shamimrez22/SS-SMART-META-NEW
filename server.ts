@@ -636,11 +636,11 @@ function normalizeGeminiModelName(rawModel?: string): string {
   if (m === 'gemini-2.5-flash-lite' || m === 'gemini-3.5-flash') {
     return 'gemini-2.5-flash-lite';
   }
-  if (m === 'gemini-3.1-flash-lite') {
-    return 'gemini-3.1-flash-lite';
+  if (m === 'gemini-3-flash-preview' || m === 'gemini-3-flash') {
+    return 'gemini-3-flash-preview';
   }
-  if (m === 'gemini-4-hydrogen') {
-    return 'gemini-4-hydrogen';
+  if (m === 'gemini-3.1-flash-lite-preview' || m === 'gemini-3.1-flash-lite') {
+    return 'gemini-3.1-flash-lite-preview';
   }
   // Map all other aliases to verified fast gemini-2.5-flash
   return 'gemini-2.5-flash';
@@ -651,7 +651,8 @@ function getAvailableGeminiModels(preferredModel?: string, activeKey?: string): 
   const allowed = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite"
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview"
   ];
   const normalizedPreferred = normalizeGeminiModelName(preferredModel);
   const candidates = [
@@ -986,7 +987,7 @@ function generateSmartFallbackMetadata(
         });
 
         // Fast direct SDK test with primary model (gemini-2.5-flash)
-        const testModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"];
+        const testModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"];
         let lastError: any = null;
 
         for (const model of testModels) {
@@ -1086,12 +1087,14 @@ function generateSmartFallbackMetadata(
         maxDescriptionWords = 45,
         maxKeywords = 50
       } = req.body;
-      const serverEnvKey = (
+      const rawEnvKey = (
         process.env.GEMINI_API_KEY ||
         process.env.GOOGLE_API_KEY ||
         process.env.API_KEY ||
         ''
-      ).trim();
+      ).trim().replace(/^["']|["']$/g, '');
+      const isPlaceholderKey = !rawEnvKey || rawEnvKey.length < 20 || /^(my_gemini_api_key|your_api_key|placeholder|replace_me)/i.test(rawEnvKey);
+      const serverEnvKey = isPlaceholderKey ? '' : rawEnvKey;
       
       // Multi-key failover pool: Prioritize active server env key first, then all configured user keys + disk-saved keys
       const rawCandidateKeys: string[] = [];
@@ -1245,7 +1248,7 @@ Return ONLY valid JSON with keys:
           });
 
           const modelsToTry = ignoreCooloff
-            ? ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.1-flash-lite"]
+            ? ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"]
             : getAvailableGeminiModels(requestedModel, activeKey);
 
           for (const model of modelsToTry) {
@@ -1265,7 +1268,7 @@ Return ONLY valid JSON with keys:
                   config: callConfig
                 }),
                 new Promise((_, reject) =>
-                  setTimeout(() => reject(new Error(`Model ${model} timed out after 22s`)), 22000)
+                  setTimeout(() => reject(new Error(`Model ${model} timed out after 15s`)), 15000)
                 )
               ]);
               if (response?.text) {

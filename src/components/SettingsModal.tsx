@@ -1025,7 +1025,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {[
                       { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash (Vision Pro)', tag: 'RECOMMENDED', speed: '⚡ Fast (1.5s)', desc: 'Official flagship multimodal vision model with highest accuracy for stock metadata & keywords.' },
                       { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash-Lite (Turbo)', tag: 'HIGH-SPEED', speed: '🚀 Ultra Fast (0.9s)', desc: 'Ultra-fast lightweight vision model with separate quota pool for large batch processing.' },
-                      { id: 'gemini-3.1-flash-lite', name: 'Gemini 3.1 Flash-Lite', tag: 'FAILOVER', speed: '⚡ Fast (1.8s)', desc: 'Secondary high-throughput vision failover model.' }
+                      { id: 'gemini-3.1-flash-lite-preview', name: 'Gemini 3.1 Flash-Lite', tag: 'FAILOVER', speed: '⚡ Fast (1.8s)', desc: 'Secondary high-throughput vision failover model.' }
                     ].map(model => (
                       <div
                         key={model.id}

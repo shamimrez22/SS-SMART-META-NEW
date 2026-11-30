@@ -1185,7 +1185,7 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({
                     >
                       <option value="gemini-2.5-flash">Gemini 2.5 Flash (High Accuracy)</option>
                       <option value="gemini-2.5-flash-lite">Gemini 2.5 Flash-Lite (Max Speed)</option>
-                      <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash-Lite (Failover)</option>
+                      <option value="gemini-3.1-flash-lite-preview">Gemini 3.1 Flash-Lite (Failover)</option>
                     </select>
                   </div>
 

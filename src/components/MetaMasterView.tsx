@@ -392,12 +392,21 @@ const TableRow = React.memo<TableRowProps>(({
       <div 
         className={cn(
           "w-[20%] truncate pr-2 hover:text-cyan-300 font-semibold", 
-          isCompletedThis ? (isBlue ? "text-slate-100" : (isDark ? "text-slate-100" : "text-slate-100")) : textClass
+          isErrorThis ? "text-rose-400 cursor-pointer hover:underline" : (isCompletedThis ? (isBlue ? "text-slate-100" : (isDark ? "text-slate-100" : "text-slate-100")) : textClass)
         )} 
-        title={`${displayDescription} (Click to copy)`}
-        onClick={(e) => onCopy(e, file.description || displayDescription, `desc-${file.id}`)}
+        title={isErrorThis ? `${file.errorMessage || 'Generation failed'} — Click to retry` : `${displayDescription} (Click to copy)`}
+        onClick={(e) => {
+          if (isErrorThis) {
+            e.stopPropagation();
+            onRetry(file.id);
+            return;
+          }
+          onCopy(e, file.description || displayDescription, `desc-${file.id}`);
+        }}
       >
-        {copiedCell === `desc-${file.id}` ? '✓ Copied' : displayDescription}
+        {isErrorThis
+          ? `⚠ ${file.errorMessage || 'Failed — Click to retry'}`
+          : (copiedCell === `desc-${file.id}` ? '✓ Copied' : displayDescription)}
       </div>
 
       {/* Category */}

@@ -516,102 +516,198 @@ export async function callServerGemini(
     }, { once: true });
   }
 
-  const keyList = Array.isArray(apiKey) ? apiKey : (apiKey ? [apiKey] : []);
+  const keyList = Array.isArray(apiKey) ? apiKey.map(k => String(k || '').trim()).filter(Boolean) : (apiKey ? [String(apiKey).trim()] : []);
   const safeRemotePreviewUrl = (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('http')) ? previewUrl : '';
 
-  const res = await fetch("/api/generate-metadata", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    signal: controller.signal,
-    body: JSON.stringify({
-      fileBase64: base64,
-      previewUrl: safeRemotePreviewUrl,
-      mimeType: 'image/jpeg',
-      filename: file.name,
-      isVideo: Boolean(isVideo),
-      isVector: Boolean(isVector),
-      prompt,
-      apiKeys: keyList,
-      apiKey: keyList[0] || '',
-      model: settings.aiModel || 'gemini-2.5-flash',
-      keywordStyle: settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed'),
-      singleWordKeywords: Boolean(settings?.singleWordKeywords),
-      minTitleWords: settings?.minTitleWords || 7,
-      maxTitleWords: settings?.maxTitleWords || 15,
-      minDescriptionWords: settings?.minDescriptionWords || 20,
-      maxDescriptionWords: settings?.maxDescriptionWords || 45,
-      maxKeywords: settings?.maxKeywords || 50
-    })
-  });
-  clearTimeout(timeoutId);
+  const formatMetadataResponse = (rawMeta: any) => {
+    const rawTitle = String(rawMeta?.title || '').trim();
+    const sanitizedTitleObj = sanitizeStockTitle(rawTitle, settings.marketplace || 'universal');
+    const cleanTitle = sanitizedTitleObj?.title || rawTitle;
 
-  if (res.ok) {
-    const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
-      throw new Error('Metadata API endpoint is unavailable on this static host. Please open the full server app URL.');
-    }
-    const data = await res.json();
-    if (data.success && data.metadata) {
-      const rawTitle = String(data.metadata.title || '').trim();
-      const sanitizedTitleObj = sanitizeStockTitle(rawTitle, settings.marketplace || 'universal');
-      const cleanTitle = sanitizedTitleObj?.title || rawTitle;
+    const rawKeywords = Array.isArray(rawMeta?.keywords)
+      ? rawMeta.keywords.map((k: any) => String(k).trim()).join(', ')
+      : String(rawMeta?.keywords || '').trim();
+    const activeKwStyle = settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed');
+    const sanitizedKwObj = sanitizeStockKeywords(rawKeywords, cleanTitle, settings?.maxKeywords || 50, settings?.singleWordKeywords, activeKwStyle);
+    const cleanKeywords = sanitizedKwObj?.keywords || rawKeywords;
 
-      const rawKeywords = String(data.metadata.keywords || '').trim();
-      const activeKwStyle = settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed');
-      const sanitizedKwObj = sanitizeStockKeywords(rawKeywords, cleanTitle, settings?.maxKeywords || 50, settings?.singleWordKeywords, activeKwStyle);
-      const cleanKeywords = sanitizedKwObj?.keywords || rawKeywords;
+    const finalTitle = enforceStockTitleWordLimits(
+      cleanTitle,
+      settings?.minTitleWords || 7,
+      settings?.maxTitleWords || 15,
+      {
+        filename: file.name,
+        isVector,
+        isVideo,
+        category: rawMeta?.category,
+        keywords: cleanKeywords
+      }
+    );
 
-      const finalTitle = enforceStockTitleWordLimits(
-        cleanTitle,
-        settings?.minTitleWords || 7,
-        settings?.maxTitleWords || 15,
+    let cleanDesc = String(rawMeta?.description || '').trim();
+    if (!cleanDesc || cleanDesc.length < 15) {
+      const cleanFileTitle = file?.name ? file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, ' ') : (finalTitle || "Stock Asset");
+      const nameWords = cleanFileTitle.split(/\s+/).filter(Boolean);
+      cleanDesc = generateUniqueImageDescription(
+        finalTitle || cleanFileTitle,
+        nameWords,
         {
           filename: file.name,
           isVector,
           isVideo,
-          category: data.metadata.category,
-          keywords: cleanKeywords
+          category: rawMeta?.category || 'Objects',
+          keywords: cleanKeywords,
+          minWords: settings?.minDescriptionWords || 20,
+          maxWords: settings?.maxDescriptionWords || 45
         }
       );
-
-      let cleanDesc = String(data.metadata.description || '').trim();
-      if (!cleanDesc || cleanDesc.length < 15) {
-        const cleanFileTitle = file?.name ? file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, ' ') : (finalTitle || "Stock Asset");
-        const nameWords = cleanFileTitle.split(/\s+/).filter(Boolean);
-        cleanDesc = generateUniqueImageDescription(
-          finalTitle || cleanFileTitle,
-          nameWords,
-          {
-            filename: file.name,
-            isVector,
-            isVideo,
-            category: data.metadata.category || 'Objects',
-            keywords: cleanKeywords,
-            minWords: settings?.minDescriptionWords || 20,
-            maxWords: settings?.maxDescriptionWords || 45
-          }
-        );
-      }
-
-      return {
-        ...data.metadata,
-        title: finalTitle,
-        keywords: cleanKeywords,
-        description: cleanDesc,
-        category: String(data.metadata.category || 'People').trim(),
-        rating: data.metadata.rating || 5,
-        previewUrl: base64 && base64.startsWith('data:image/') ? base64 : undefined
-      };
     }
-    const errMsg = typeof data?.error === 'object' ? data.error?.message : data?.error;
-    throw new Error(errMsg || 'Server route returned invalid metadata');
-  }
-  let errPayload: any = null;
+
+    return {
+      ...rawMeta,
+      title: finalTitle,
+      keywords: cleanKeywords,
+      description: cleanDesc,
+      category: String(rawMeta?.category || 'People').trim(),
+      rating: rawMeta?.rating || 5,
+      previewUrl: base64 && base64.startsWith('data:image/') ? base64 : undefined
+    };
+  };
+
+  let res: Response | null = null;
+  let serverUnavailable = false;
   try {
-    errPayload = await res.json();
-  } catch {}
-  const errText = typeof errPayload?.error === 'object' ? errPayload.error?.message : errPayload?.error;
-  throw new Error(errText || `Server route failed with status ${res.status}`);
+    res = await fetch("/api/generate-metadata", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        fileBase64: base64,
+        previewUrl: safeRemotePreviewUrl,
+        mimeType: 'image/jpeg',
+        filename: file.name,
+        isVideo: Boolean(isVideo),
+        isVector: Boolean(isVector),
+        prompt,
+        apiKeys: keyList,
+        apiKey: keyList[0] || '',
+        model: settings.aiModel || 'gemini-2.5-flash',
+        keywordStyle: settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed'),
+        singleWordKeywords: Boolean(settings?.singleWordKeywords),
+        minTitleWords: settings?.minTitleWords || 7,
+        maxTitleWords: settings?.maxTitleWords || 15,
+        minDescriptionWords: settings?.minDescriptionWords || 20,
+        maxDescriptionWords: settings?.maxDescriptionWords || 45,
+        maxKeywords: settings?.maxKeywords || 50
+      })
+    });
+  } catch (fetchErr: any) {
+    clearTimeout(timeoutId);
+    if (fetchErr?.name === 'AbortError') throw fetchErr;
+    serverUnavailable = true;
+  }
+  clearTimeout(timeoutId);
+
+  if (res) {
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      // Static SPA host (e.g. Cloudflare Workers Assets) where Express /api routes are not mounted
+      serverUnavailable = true;
+    } else if (res.ok) {
+      const data = await res.json();
+      if (data.success && data.metadata) {
+        return formatMetadataResponse(data.metadata);
+      }
+      const errMsg = typeof data?.error === 'object' ? data.error?.message : data?.error;
+      throw new Error(errMsg || 'Server route returned invalid metadata');
+    } else {
+      let errPayload: any = null;
+      try {
+        errPayload = await res.json();
+      } catch {}
+      const errText = typeof errPayload?.error === 'object' ? errPayload.error?.message : errPayload?.error;
+      throw new Error(errText || `Server route failed with status ${res.status}`);
+    }
+  }
+
+  // Static-host BYOK fallback: when hosted as a static SPA without Express backend,
+  // use the user's own Gemini API key(s) from Manage Keys directly against Gemini REST API.
+  if (serverUnavailable) {
+    const userGeminiKeys = keyList.filter(k => k.length >= 20);
+    if (userGeminiKeys.length === 0) {
+      throw new Error('Static host detected: please add your Gemini API key in Manage Keys (or use the server app URL).');
+    }
+
+    const cleanB64 = base64 && base64.startsWith('data:image/')
+      ? base64.replace(/^data:[^;]+;base64,/, '').trim()
+      : '';
+    const modelsToTry = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-3-flash-preview'];
+    let lastStaticErr = 'Gemini API request failed';
+
+    for (const userKey of userGeminiKeys) {
+      let dropImage = false;
+      for (const modelName of modelsToTry) {
+        const reqParts: any[] = [];
+        if (cleanB64.length > 50 && !dropImage) {
+          reqParts.push({ inline_data: { mime_type: 'image/jpeg', data: cleanB64 } });
+        }
+        reqParts.push({ text: prompt });
+
+        try {
+          const directCtrl = new AbortController();
+          const directTimer = setTimeout(() => directCtrl.abort(), 20000);
+          const directRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:generateContent`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': userKey
+              },
+              signal: signal || directCtrl.signal,
+              body: JSON.stringify({
+                contents: [{ role: 'user', parts: reqParts }],
+                generationConfig: {
+                  responseMimeType: 'application/json'
+                }
+              })
+            }
+          );
+          clearTimeout(directTimer);
+
+          if (!directRes.ok) {
+            const errJson = await directRes.json().catch(() => ({}));
+            const msg = errJson?.error?.message || `HTTP ${directRes.status}`;
+            lastStaticErr = msg;
+            if (directRes.status === 400 && !dropImage && cleanB64.length > 50 && !msg.includes('API key')) {
+              dropImage = true;
+              continue;
+            }
+            if (directRes.status === 401 || directRes.status === 403 || msg.includes('API key')) {
+              break; // Rotate to next user key
+            }
+            continue;
+          }
+
+          const directData = await directRes.json();
+          const rawText = directData?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || '';
+          if (rawText) {
+            const parsedObj = JSON.parse(repairJson(rawText));
+            const metaObj = Array.isArray(parsedObj) ? parsedObj[0] : parsedObj;
+            if (metaObj && metaObj.title) {
+              return formatMetadataResponse(metaObj);
+            }
+          }
+        } catch (e: any) {
+          if (e?.name === 'AbortError' && signal?.aborted) throw e;
+          lastStaticErr = e?.message || lastStaticErr;
+        }
+      }
+    }
+    throw new Error(lastStaticErr);
+  }
+
+  throw new Error('Metadata API endpoint did not respond');
 }
 
 export async function generateMetadata(
@@ -1400,19 +1496,24 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
     }
   }
 
-  // Prevent sending massive payloads that will definitely fail
-  // Groq has a strict limit on request body size (~4MB)
-  if (imageData && imageData.length > 2 * 1024 * 1024) { // 2MB limit for extra safety
-    throw new Error(`${provider.toUpperCase()} Error: Image data is too large for this provider. Please use a smaller file or try Gemini.`);
+  if (imageData && imageData.startsWith('data:image/') && !imageData.startsWith('data:image/svg')) {
+    const cleanImg = await normalizeDataUrlToCleanJpeg(imageData, 512, 0.75);
+    imageData = cleanImg || undefined;
+  } else {
+    imageData = undefined;
   }
 
-  // Use vision models if image is available
-  // Groq: llama-3.2-11b-vision-preview for vision, llama-3.3-70b-versatile for text
+  // Prevent sending massive payloads that will definitely fail
+  if (imageData && imageData.length > 2 * 1024 * 1024) {
+    imageData = undefined;
+  }
+
+  // Use active vision models if image is available (Groq Llama 4 Scout vision, Mistral Pixtral)
   const model = provider === 'groq' 
-    ? (imageData ? "llama-3.2-11b-vision-preview" : "llama-3.3-70b-versatile")
+    ? (imageData ? "meta-llama/llama-4-scout-17b-16e-instruct" : "llama-3.3-70b-versatile")
     : (imageData ? "pixtral-12b-2409" : "mistral-small-latest");
 
-  let prompt = getPrompt(settings, file?.name || "unnamed_file", isVideo);
+  let prompt = getPrompt(settings, file?.name || "unnamed_file", isVideo, isEps);
   if (isEps) {
     const epsInfo = await extractEpsMetadata(file);
     prompt += `\n\n[FILE CONTEXT]\nType: EPS Vector Illustration\nFilename: ${file.name}\n${epsInfo}`;
@@ -1435,12 +1536,23 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
     content = `${systemInstruction}\n\n${prompt}`;
   }
 
-  try {
-    // Add a 60-second timeout to prevent indefinite hanging
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 60000);
+  const requestBody = {
+    model,
+    messages: [
+      { role: "user", content: content }
+    ],
+    // JSON mode can sometimes cause 400 errors with vision models in some providers
+    response_format: imageData ? undefined : { type: "json_object" },
+    temperature: 0.3,
+    max_tokens: 1024
+  };
 
-    const response = await fetch("/api/ai-proxy", {
+  try {
+    // Keep per-3P-key timeout bounded at 22s so failover to next key or Gemini completes well inside batch limit
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 22000);
+
+    let response = await fetch("/api/ai-proxy", {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
@@ -1448,19 +1560,24 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
       body: JSON.stringify({
         url,
         apiKey,
-        body: {
-          model,
-          messages: [
-            { role: "user", content: content }
-          ],
-          // JSON mode can sometimes cause 400 errors with vision models in some providers
-          response_format: imageData ? undefined : { type: "json_object" },
-          temperature: 0.3,
-          max_tokens: 1024
-        }
+        body: requestBody
       }),
       signal: controller.signal
     });
+
+    const proxyCt = response.headers.get('content-type') || '';
+    if (response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
+      // Static host without Express /api/ai-proxy: call provider directly with user's BYOK key
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(requestBody),
+        signal: controller.signal
+      });
+    }
 
     clearTimeout(timeoutId);
 
