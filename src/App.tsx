@@ -1663,26 +1663,27 @@ export default function App() {
         handlesToRequest.push(h);
       }
     }
-    // Request permissions sequentially (never in parallel, as Chrome only allows one prompt at a time and rejects handles 1..N with NotAllowedError)
-    let grantedAny = false;
-    for (const h of handlesToRequest) {
-      try {
-        const q = typeof h.queryPermission === 'function'
-          ? await h.queryPermission({ mode: 'readwrite' })
-          : 'granted';
-        if (q === 'granted') {
-          grantedAny = true;
-          continue;
+    if (handlesToRequest.length === 0) return false;
+    // Check existing permissions in parallel, then request ungranted handles concurrently in the same user activation turn
+    const statuses = await Promise.all(
+      handlesToRequest.map(async (h) => {
+        try {
+          return typeof h.queryPermission === 'function'
+            ? await h.queryPermission({ mode: 'readwrite' })
+            : 'granted';
+        } catch {
+          return 'prompt';
         }
-        const res = await h.requestPermission({ mode: 'readwrite' });
-        if (res === 'granted') {
-          grantedAny = true;
-        } else {
-          // User denied permission prompt; stop spamming further prompts
-          break;
-        }
-      } catch {
-        break;
+      })
+    );
+    const needGrant = handlesToRequest.filter((_, idx) => statuses[idx] !== 'granted');
+    let grantedAny = statuses.some(s => s === 'granted');
+    if (needGrant.length > 0) {
+      const results = await Promise.allSettled(
+        needGrant.map((h) => h.requestPermission({ mode: 'readwrite' }))
+      );
+      if (results.some(r => r.status === 'fulfilled' && r.value === 'granted')) {
+        grantedAny = true;
       }
     }
     return grantedAny;
@@ -1876,16 +1877,14 @@ export default function App() {
         errMsg.includes('cross origin') ||
         errMsg.includes('sub frame') ||
         errMsg.includes('permissions policy') ||
-        errMsg.includes('not allowed in this context') ||
-        errMsg.includes('user activation') ||
-        err?.name === 'TypeError';
+        errMsg.includes('not allowed in this context');
 
       if (isPolicyOrFrameBlock) {
         setFsApiBlocked(true);
         setErrorModal({
           isOpen: true,
           filename: 'Browser Picker Fallback',
-          message: 'এই হোস্ট বা ব্রাউজারে ডিরেক্ট ফোল্ডার API সীমাবদ্ধ। নিচের বাটনে ক্লিক করে সাথে সাথে আপনার ফোল্ডার বা ফাইলগুলো লোড করুন:'
+          message: 'এই হোস্ট বা ব্রাউজারে ডিরেক্ট ফোল্ডার API সীমাবদ্ধ। সরাসরি মেইন ফাইলে Embed করতে ওপরের NEW TAB বাটনে ক্লিক করে নতুন ট্যাবে খুলুন:'
         });
         return;
       }
@@ -1921,17 +1920,27 @@ export default function App() {
       const handlesMap: Record<string, any> = {};
       const filesByNameMap = new Map<string, { file: File; handle: any }>();
 
+      // Request readwrite permissions on ALL picked handles concurrently FIRST (before any getFile await consumes user activation!)
+      try {
+        const permStates = await Promise.all(
+          fileHandles.map(async (fh: any) => {
+            try {
+              return typeof fh.queryPermission === 'function'
+                ? await fh.queryPermission({ mode: 'readwrite' })
+                : 'granted';
+            } catch {
+              return 'prompt';
+            }
+          })
+        );
+        const ungranted = fileHandles.filter((_: any, i: number) => permStates[i] !== 'granted' && typeof fileHandles[i].requestPermission === 'function');
+        if (ungranted.length > 0) {
+          await Promise.allSettled(ungranted.map((fh: any) => fh.requestPermission({ mode: 'readwrite' })));
+        }
+      } catch {}
+
       for (const fh of fileHandles) {
         try {
-          // Request readwrite permission right inside the user pick gesture so Auto-Embed & 1-click Embed write directly to disk without extra prompts!
-          if (typeof fh.queryPermission === 'function') {
-            try {
-              const qp = await fh.queryPermission({ mode: 'readwrite' });
-              if (qp !== 'granted' && typeof fh.requestPermission === 'function') {
-                await fh.requestPermission({ mode: 'readwrite' });
-              }
-            } catch {}
-          }
           const f: File = await fh.getFile();
           (f as any).handle = fh;
           pickedFiles.push(f);
@@ -2034,8 +2043,10 @@ export default function App() {
     } catch (err: any) {
       setIsLoadingFiles(false);
       if (err?.name === 'AbortError') return;
-      console.warn("showOpenFilePicker restricted, switching to native file input:", err);
-      setFsApiBlocked(true);
+      const errMsg = String(err?.message || err || '').toLowerCase();
+      if (errMsg.includes('cross origin') || errMsg.includes('sub frame') || errMsg.includes('permissions policy')) {
+        setFsApiBlocked(true);
+      }
       const input = fileInputRef.current || (document.getElementById('file-upload') as HTMLInputElement | null);
       if (input) {
         try {
@@ -2043,12 +2054,6 @@ export default function App() {
           input.click();
         } catch {}
       }
-      // Show a clean 1-click native label fallback in case browser blocked programmatic input.click() after await
-      setErrorModal({
-        isOpen: true,
-        filename: 'Browser Picker Fallback',
-        message: 'ব্রাউজার সিকিউরিটি পলিসির কারণে ডিরেক্ট ফাইল পিকার ওপেন হয়নি। নিচের বাটনে ক্লিক করে সাথে সাথে আপনার ফাইল বা ফোল্ডার সিলেক্ট করুন:'
-      });
     }
   };
 
@@ -3480,15 +3485,42 @@ export default function App() {
           }));
           break;
 
-        case 'freepik':
-          // Freepik Contributor CSV template
-          // Headers: File name, Title, Tags
-          data = targetFiles.map(f => ({
-            'File name': f.filename,
-            'Title': (f.title || f.filename.replace(/\.[^/.]+$/, "")).slice(0, 100),
-            'Tags': getCleanKeywordsList(f.keywords || '', 50)
-          }));
+        case 'freepik': {
+          // Strict Freepik Contributor CSV template (no BOM, exact lowercase header: filename,title,keywords)
+          // Includes both current & original disk filenames so Freepik matches 100% whether renamed or not!
+          const freepikRows: Record<string, string>[] = [];
+          const seenFpNames = new Set<string>();
+          const trimFpTitle = (raw: string) => {
+            const clean = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+            if (clean.length <= 100) return clean;
+            const cut = clean.slice(0, 100);
+            const sp = cut.lastIndexOf(' ');
+            return (sp >= 50 ? cut.slice(0, sp) : cut).replace(/[,;:\-–—]+$/, '').trim();
+          };
+          for (const f of targetFiles) {
+            const fpTitle = trimFpTitle(f.title || f.filename.replace(/\.[^/.]+$/, ''));
+            const fpKeywords = getCleanKeywordsList(f.keywords || '', 50);
+            const namesToMatch = [
+              f.filename,
+              (f as any).currentDiskFilename,
+              f.originalFilename,
+              (f as any).initialDiskFilename
+            ].filter((n): n is string => Boolean(n && String(n).trim()));
+            for (const fn of namesToMatch) {
+              const cleanFn = String(fn).trim();
+              const key = cleanFn.toLowerCase();
+              if (seenFpNames.has(key)) continue;
+              seenFpNames.add(key);
+              freepikRows.push({
+                'filename': cleanFn,
+                'title': fpTitle,
+                'keywords': fpKeywords
+              });
+            }
+          }
+          data = freepikRows;
           break;
+        }
 
         case 'vecteezy':
           // Vecteezy Contributor CSV template
@@ -3677,10 +3709,9 @@ export default function App() {
       }
     }
 
-    // Add UTF-8 BOM (\uFEFF) only for generic CSVs to help Microsoft Excel.
-    // CRITICAL: Shutterstock strictly rejects UTF-8 BOM (\uFEFF) because it causes column 1 to be misread as \uFEFFFilename!
-    const isShutterstockExport = format === 'shutterstock' || format === 'shutterstock_footage';
-    const blobContent = (format === 'json' || format === 'txt' || isShutterstockExport) ? content : `\uFEFF${content}`;
+    // Pure UTF-8 WITHOUT Byte Order Mark (BOM) — Freepik, Shutterstock, Adobe Stock & all stock CSV importers
+    // fail with "Missing columns: filename" if \uFEFF is prepended to column 1!
+    const blobContent = content;
     const blob = new Blob([blobContent], { type: mimeType });
     const link = document.createElement('a');
     const url = URL.createObjectURL(blob);
@@ -3898,8 +3929,10 @@ export default function App() {
       inPlaceCount,
       renamedDiskCount,
       message: inPlaceCount > 0
-        ? `Successfully embedded metadata & renamed ${inPlaceCount} file(s) directly inside original folder on disk!`
-        : `Embedded ${candidateFiles.length} file(s) — saving directly...`,
+        ? `Successfully embedded metadata & renamed ${inPlaceCount} main file(s) directly on disk!`
+        : (isInIframeSafe()
+            ? 'মেইন ফাইলে সরাসরি Embed করতে নতুন ট্যাবে (NEW TAB) ওপেন করুন।'
+            : 'মেইন ফাইলে সরাসরি Embed করতে নিচের বাটনে ক্লিক করে ফোল্ডার বা ফাইল পারমিশন দিন।'),
     }));
 
     if (inPlaceCount > 0) {
@@ -3910,30 +3943,8 @@ export default function App() {
         `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে সরাসরি মেটাডাটা ও রিনেম সেভ সম্পন্ন হয়েছে!`, 
         'success'
       );
-    } else if (embeddedBlobs.length > 0) {
-      // Browser could not write in-place (e.g. iframe or no disk handle): immediately deliver the embedded file(s) without showing the 3-button wall!
-      setTimeout(() => {
-        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-      }, 900);
-      if (embeddedBlobs.length === 1) {
-        triggerDirectFileDownload(embeddedBlobs[0].blob, embeddedBlobs[0].filename);
-      } else {
-        try {
-          const zip = new JSZip();
-          for (const item of embeddedBlobs) {
-            zip.file(item.filename, item.blob);
-          }
-          const zipBlob = await zip.generateAsync({ type: 'blob' });
-          triggerDirectFileDownload(zipBlob, `SS_SMART_META_Embedded_${Date.now()}.zip`);
-        } catch (zipErr) {
-          console.warn("Fallback embedded ZIP packaging failed:", zipErr);
-        }
-      }
-    } else {
-      setTimeout(() => {
-        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-      }, 1500);
     }
+    // NEVER auto-download a .ZIP file! When inPlaceCount === 0, embedPopup shows direct main-file disk write actions only.
   };
 
   const filteredFiles = useMemo(() => {
@@ -4614,11 +4625,74 @@ export default function App() {
               <span className="text-emerald-400 font-semibold shrink-0">
                 {embedPopup.status === 'completed' 
                   ? (embedPopup.inPlaceCount > 0
-                      ? `✓ In-Place Saved (${embedPopup.inPlaceCount})` 
-                      : `✓ Processed (${embedPopup.total})`) 
+                      ? `✓ Main File Saved (${embedPopup.inPlaceCount})` 
+                      : 'Disk Access Needed') 
                   : 'IPTC/EXIF/XMP'}
               </span>
             </div>
+
+            {/* Direct Main-File Disk Write Action ONLY (Zero ZIP Download!) when browser has no disk handle yet */}
+            {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
+              <div className="pt-1.5 mt-1 border-t border-slate-700/70 flex flex-col gap-1.5">
+                {isInIframeSafe() ? (
+                  <>
+                    <p className="text-[10px] text-amber-300 leading-snug">
+                      প্রিভিউ ফ্রেমের ভেতর থেকে ব্রাউজার মূল ফাইলে রাইট ব্লক করে। সরাসরি মেইন ফাইলে Embed করতে নতুন ট্যাবে ওপেন করুন:
+                    </p>
+                    <a
+                      href={(() => {
+                        try {
+                          const u = new URL(window.location.href);
+                          u.searchParams.set('sync', '1');
+                          return u.toString();
+                        } catch {
+                          return window.location.href;
+                        }
+                      })()}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => setEmbedPopup(prev => ({ ...prev, isOpen: false }))}
+                      className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 transition-all no-underline shadow-sm"
+                    >
+                      <ExternalLink size={12} />
+                      <span>NEW TAB-এ খুলুন (ডিরেক্ট মেইন ফাইল Embed)</span>
+                    </a>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-[10px] text-amber-300 leading-snug">
+                      মূল ফাইলে সরাসরি মেটাডাটা বসাতে ফোল্ডার বা ফাইল পারমিশন দিন (কোনো ZIP ডাউনলোড হবে না):
+                    </p>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                        await handleDirectorySelect(embedPopup.type === 'single' ? 'all' : embedPopup.type);
+                        if (directoryHandleRef.current) {
+                          await handleEmbed(embedPopup.type === 'single' ? 'all' : embedPopup.type);
+                        }
+                      }}
+                      className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                    >
+                      <FolderCheck size={12} />
+                      <span>ফোল্ডার সিলেক্ট করে মেইন ফাইলে Embed করুন</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        pendingEmbedTypeRef.current = embedPopup.type === 'single' ? 'all' : embedPopup.type;
+                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                        await handleFileSelectDirect();
+                      }}
+                      className="w-full py-1.5 px-2.5 bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                    >
+                      <Upload size={12} />
+                      <span>Desktop/Downloads মেইন ফাইল সিলেক্ট (Ctrl+A)</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
 
           </div>
         </div>

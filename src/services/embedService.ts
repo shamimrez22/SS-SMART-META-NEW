@@ -210,6 +210,9 @@ export function createIptcApp13Block(
   // 1:90 Coded Character Set (UTF-8 escape sequence: ESC % G -> 0x1B, 0x25, 0x47)
   addTag(1, 90, new Uint8Array([0x1B, 0x25, 0x47]));
 
+  // 2:00 Application Record Version (IPTC IIM v4 standard requirement for strict parsers like Freepik/PHP iptcparse)
+  addTag(2, 0, new Uint8Array([0x00, 0x04]));
+
   // Freepik Title limit is 5-100 chars; keep clean word-boundary title <= 100 chars
   const cleanTitle = trimAtWordBoundary(title, 100);
 
@@ -957,31 +960,40 @@ export async function embedMetadataInEpsBlob(
     const psSlice = isDosEps && psOffset > 0 ? bytes.subarray(psOffset, psOffset + psLength) : bytes;
     const suffixBytes = isDosEps && psOffset > 0 ? bytes.subarray(psOffset + psLength) : new Uint8Array(0);
 
-    // Search for existing XMP packet inside psSlice using byte-level search
+    // Search for existing XMP packet(s) inside psSlice using byte-level search (replace ALL occurrences so no stale XMP survives)
     const startPattern = new TextEncoder().encode('<?xpacket begin');
-    const xmpStart = findSubarray(psSlice, startPattern);
+    const endPattern = new TextEncoder().encode('<?xpacket end');
+    const closePattern = new TextEncoder().encode('?>');
+    const firstXmpStart = findSubarray(psSlice, startPattern);
 
     const baseXml = createXmpPacket(metadata, 'application/postscript');
+    const baseXmlBytes = new TextEncoder().encode(baseXml);
     let newPsBytes: Uint8Array;
     let delta = 0;
 
-    if (xmpStart !== -1) {
-      // Find end marker
-      const endPattern = new TextEncoder().encode('<?xpacket end');
-      const xmpEndStart = findSubarray(psSlice, endPattern, xmpStart);
-      let xmpEnd = -1;
-      if (xmpEndStart !== -1) {
-        const closePattern = new TextEncoder().encode('?>');
-        const closeIdx = findSubarray(psSlice, closePattern, xmpEndStart);
-        if (closeIdx !== -1) {
-          xmpEnd = closeIdx + 2;
+    if (firstXmpStart !== -1) {
+      let workingPs = new Uint8Array(psSlice);
+      let searchFrom = 0;
+      let replacedAny = false;
+
+      while (searchFrom < workingPs.length) {
+        const xmpStart = findSubarray(workingPs, startPattern, searchFrom);
+        if (xmpStart === -1) break;
+
+        const xmpEndStart = findSubarray(workingPs, endPattern, xmpStart);
+        let xmpEnd = -1;
+        if (xmpEndStart !== -1) {
+          const closeIdx = findSubarray(workingPs, closePattern, xmpEndStart);
+          if (closeIdx !== -1) {
+            xmpEnd = closeIdx + 2;
+          }
         }
-      }
 
-      if (xmpEnd !== -1 && xmpEnd > xmpStart) {
+        if (xmpEnd === -1 || xmpEnd <= xmpStart) {
+          break;
+        }
+
         const origPacketLen = xmpEnd - xmpStart;
-        const baseXmlBytes = new TextEncoder().encode(baseXml);
-
         if (baseXmlBytes.length <= origPacketLen) {
           // Standard in-place padding: Insert spaces before <?xpacket end= to match exact original length!
           const padCount = origPacketLen - baseXmlBytes.length;
@@ -992,16 +1004,14 @@ export async function embedMetadataInEpsBlob(
             : baseXml + ' '.repeat(padCount);
           const paddedBytes = new TextEncoder().encode(paddedXml);
 
-          newPsBytes = new Uint8Array(psSlice.length);
-          newPsBytes.set(psSlice.subarray(0, xmpStart), 0);
-          newPsBytes.set(paddedBytes, xmpStart);
-          newPsBytes.set(psSlice.subarray(xmpEnd), xmpStart + paddedBytes.length);
-          delta = 0; // ZERO offset shift, 100% preservation of PostScript /MetadataString length!
+          workingPs.set(paddedBytes, xmpStart);
+          replacedAny = true;
+          searchFrom = xmpStart + paddedBytes.length;
         } else {
           // Metadata is longer than existing XMP packet: cleanly update BOTH /MetadataString and %begin_xml_packet byte counts!
           const lookback = Math.max(0, xmpStart - 1200);
-          const beforePrefix = psSlice.subarray(0, lookback);
-          let headerBefore = new TextDecoder('latin1').decode(psSlice.subarray(lookback, xmpStart));
+          const beforePrefix = workingPs.subarray(0, lookback);
+          let headerBefore = new TextDecoder('latin1').decode(workingPs.subarray(lookback, xmpStart));
           const origDeclMatch = headerBefore.match(/%begin_xml_packet:\s*(\d+)/i) || headerBefore.match(/\/MetadataString\s+(\d+)\s+string\s+def/i);
           const origDeclLen = origDeclMatch ? parseInt(origDeclMatch[1], 10) : origPacketLen;
           const extraTrailingBytes = (origDeclLen >= origPacketLen && origDeclLen - origPacketLen <= 4) ? (origDeclLen - origPacketLen) : 0;
@@ -1013,18 +1023,24 @@ export async function embedMetadataInEpsBlob(
           for (let i = 0; i < headerBefore.length; i++) {
             updatedHeaderBytes[i] = headerBefore.charCodeAt(i) & 0xff;
           }
-          const afterPacket = psSlice.subarray(xmpEnd);
+          const afterPacket = workingPs.subarray(xmpEnd);
 
-          newPsBytes = new Uint8Array(beforePrefix.length + updatedHeaderBytes.length + baseXmlBytes.length + afterPacket.length);
+          const rebuilt = new Uint8Array(beforePrefix.length + updatedHeaderBytes.length + baseXmlBytes.length + afterPacket.length);
           let off = 0;
-          newPsBytes.set(beforePrefix, off); off += beforePrefix.length;
-          newPsBytes.set(updatedHeaderBytes, off); off += updatedHeaderBytes.length;
-          newPsBytes.set(baseXmlBytes, off); off += baseXmlBytes.length;
-          newPsBytes.set(afterPacket, off);
-          delta = newPsBytes.length - psSlice.length;
+          rebuilt.set(beforePrefix, off); off += beforePrefix.length;
+          rebuilt.set(updatedHeaderBytes, off); off += updatedHeaderBytes.length;
+          rebuilt.set(baseXmlBytes, off); off += baseXmlBytes.length;
+          rebuilt.set(afterPacket, off);
+          workingPs = rebuilt;
+          replacedAny = true;
+          searchFrom = beforePrefix.length + updatedHeaderBytes.length + baseXmlBytes.length;
         }
+      }
+
+      if (replacedAny) {
+        newPsBytes = workingPs;
+        delta = newPsBytes.length - psSlice.length;
       } else {
-        // Fallback: decode text and inject safely
         const psText = new TextDecoder('latin1').decode(psSlice);
         const updatedPsText = injectEpsMetadata(psText, metadata);
         newPsBytes = new TextEncoder().encode(updatedPsText);
