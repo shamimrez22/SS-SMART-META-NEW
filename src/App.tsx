@@ -841,13 +841,36 @@ export default function App() {
     fileObjectsRef.current = fileObjects;
   }, [fileObjects]);
 
+  const isInIframeSafe = (): boolean => {
+    try {
+      return typeof window !== 'undefined' && window.self !== window.top;
+    } catch {
+      return true;
+    }
+  };
+
+  const [fsApiBlocked, setFsApiBlocked] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      try {
+        (el as any).webkitdirectory = true;
+        el.setAttribute('webkitdirectory', '');
+        el.setAttribute('directory', '');
+      } catch {}
+    }
+  }, []);
+
   const fileHandlesRef = useRef<Record<string, any>>({});
   const latestEmbeddedBlobsRef = useRef<{ id: string; filename: string; blob: Blob }[]>([]);
   const [genOptions, setGenOptions] = useState(() => {
     const defaultGenOptions = {
       description: true,
       filenameHint: true,
-      autoEmbed: false,
+      autoEmbed: true,
       autoRetry: true,
       pngIsolated: true,
       refinePngBg: false,
@@ -856,17 +879,24 @@ export default function App() {
       aiEnhance: false
     };
     try {
-      const saved = localStorage.getItem('ss_meta_gen_options_v1');
-      if (saved) {
-        return { ...defaultGenOptions, ...JSON.parse(saved) };
+      const savedV2 = localStorage.getItem('ss_meta_gen_options_v2');
+      if (savedV2) {
+        return { ...defaultGenOptions, ...JSON.parse(savedV2) };
+      }
+      const savedLegacy = localStorage.getItem('ss_meta_gen_options_v1');
+      if (savedLegacy) {
+        const parsed = JSON.parse(savedLegacy);
+        return { ...defaultGenOptions, ...parsed, autoEmbed: true };
       }
     } catch {}
     return defaultGenOptions;
   });
 
+  const genOptionsRef = useRef(genOptions);
   useEffect(() => {
+    genOptionsRef.current = genOptions;
     try {
-      localStorage.setItem('ss_meta_gen_options_v1', JSON.stringify(genOptions));
+      localStorage.setItem('ss_meta_gen_options_v2', JSON.stringify(genOptions));
     } catch {}
   }, [genOptions]);
 
@@ -1405,22 +1435,26 @@ export default function App() {
           }
         } catch {}
 
-        // Restore active workspace session from server if opening in New Tab so uploaded files and generated metadata are immediately present
+        // Restore active workspace session from server ONLY when explicitly synced via NEW TAB (?sync=1)
+        // so fresh visits on a published URL never load stale ghost rows without disk handles.
         try {
-          const wsRes = await fetch('/api/workspace-session');
-          if (wsRes.ok) {
-            const wsData = await wsRes.json();
-            if (wsData?.success && wsData?.session && Array.isArray(wsData.session.files) && wsData.session.files.length > 0 && filesRef.current.length === 0) {
-              const restoredFiles: StockMetadata[] = wsData.session.files;
-              filesRef.current = restoredFiles;
-              setFiles(restoredFiles);
-              if (wsData.session.folderName) {
-                setFolderName(wsData.session.folderName);
+          const shouldSyncSession = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('sync') === '1';
+          if (shouldSyncSession) {
+            const wsRes = await fetch('/api/workspace-session');
+            if (wsRes.ok) {
+              const wsData = await wsRes.json();
+              if (wsData?.success && wsData?.session && Array.isArray(wsData.session.files) && wsData.session.files.length > 0 && filesRef.current.length === 0) {
+                const restoredFiles: StockMetadata[] = wsData.session.files;
+                filesRef.current = restoredFiles;
+                setFiles(restoredFiles);
+                if (wsData.session.folderName) {
+                  setFolderName(wsData.session.folderName);
+                }
+                if (wsData.session.mode && ['all', 'image', 'vector', 'video'].includes(wsData.session.mode)) {
+                  setMode(wsData.session.mode as any);
+                }
+                setSelectedFileId(restoredFiles[0]?.id || null);
               }
-              if (wsData.session.mode && ['all', 'image', 'vector', 'video'].includes(wsData.session.mode)) {
-                setMode(wsData.session.mode as any);
-              }
-              setSelectedFileId(restoredFiles[0]?.id || null);
             }
           }
         } catch {}
@@ -1555,12 +1589,43 @@ export default function App() {
     return undefined;
   };
 
+  // Throttled thumbnail queue (max 2 concurrent) so loading 46+ huge 12384x6912 (85MP) images never spikes RAM or freezes the tab
+  const thumbQueueRef = useRef<Array<{ file: File; resolve: (url: string | undefined) => void }>>([]);
+  const activeThumbWorkersRef = useRef(0);
+
+  const pumpThumbnailQueue = () => {
+    while (activeThumbWorkersRef.current < 2 && thumbQueueRef.current.length > 0) {
+      const task = thumbQueueRef.current.shift()!;
+      activeThumbWorkersRef.current++;
+      createFastMemoryThumbnail(task.file)
+        .then(res => task.resolve(res))
+        .catch(() => task.resolve(undefined))
+        .finally(() => {
+          setTimeout(() => {
+            activeThumbWorkersRef.current = Math.max(0, activeThumbWorkersRef.current - 1);
+            pumpThumbnailQueue();
+          }, 25);
+        });
+    }
+  };
+
+  const enqueueMemoryThumbnail = (file: File): Promise<string | undefined> => {
+    return new Promise(resolve => {
+      thumbQueueRef.current.push({ file, resolve });
+      pumpThumbnailQueue();
+    });
+  };
+
   const requestReadWriteOnHandles = async (dirHandle: any, items: StockMetadata[]) => {
     if (dirHandle && typeof dirHandle.queryPermission === 'function') {
       try {
         const q = await dirHandle.queryPermission({ mode: 'readwrite' });
-        if (q !== 'granted' && typeof dirHandle.requestPermission === 'function') {
-          await dirHandle.requestPermission({ mode: 'readwrite' });
+        if (q === 'granted') {
+          return true;
+        }
+        if (typeof dirHandle.requestPermission === 'function') {
+          const req = await dirHandle.requestPermission({ mode: 'readwrite' });
+          if (req === 'granted') return true;
         }
       } catch {}
     }
@@ -1571,31 +1636,48 @@ export default function App() {
         handlesToRequest.push(h);
       }
     }
-    if (handlesToRequest.length > 0) {
+    // Request permissions sequentially (never in parallel, as Chrome only allows one prompt at a time and rejects handles 1..N with NotAllowedError)
+    let grantedAny = false;
+    for (const h of handlesToRequest) {
       try {
-        const firstH = handlesToRequest[0];
-        const qFirst = typeof firstH.queryPermission === 'function'
-          ? await firstH.queryPermission({ mode: 'readwrite' })
+        const q = typeof h.queryPermission === 'function'
+          ? await h.queryPermission({ mode: 'readwrite' })
           : 'granted';
-        if (qFirst !== 'granted') {
-          await Promise.allSettled(
-            handlesToRequest.map(h => h.requestPermission({ mode: 'readwrite' }))
-          );
+        if (q === 'granted') {
+          grantedAny = true;
+          continue;
         }
-      } catch {}
+        const res = await h.requestPermission({ mode: 'readwrite' });
+        if (res === 'granted') {
+          grantedAny = true;
+        } else {
+          // User denied permission prompt; stop spamming further prompts
+          break;
+        }
+      } catch {
+        break;
+      }
     }
+    return grantedAny;
   };
 
-  const handleDirectorySelect = async (autoEmbedAfter?: 'image' | 'video' | 'eps' | 'all') => {
-    if (autoEmbedAfter) {
-      pendingEmbedTypeRef.current = autoEmbedAfter;
+  const handleDirectorySelect = async (autoEmbedAfter?: 'image' | 'video' | 'eps' | 'all' | any) => {
+    const validEmbedType = (typeof autoEmbedAfter === 'string' && ['image', 'video', 'eps', 'all'].includes(autoEmbedAfter))
+      ? (autoEmbedAfter as 'image' | 'video' | 'eps' | 'all')
+      : undefined;
+    if (validEmbedType) {
+      pendingEmbedTypeRef.current = validEmbedType;
     }
-    const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
-    if (isInIframe || typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
-      const folderInput = document.getElementById('folder-upload') as HTMLInputElement | null;
+
+    if (fsApiBlocked || isInIframeSafe() || typeof window === 'undefined' || !('showDirectoryPicker' in window)) {
+      const folderInput = folderInputRef.current || (document.getElementById('folder-upload') as HTMLInputElement | null);
       if (folderInput) {
-        folderInput.value = '';
-        folderInput.click();
+        try {
+          (folderInput as any).webkitdirectory = true;
+          folderInput.setAttribute('webkitdirectory', '');
+          folderInput.value = '';
+          folderInput.click();
+        } catch {}
       }
       return;
     }
@@ -1725,7 +1807,7 @@ export default function App() {
             (mergedItem as any).parentDirHandle = foundMatch.parentDir;
 
             if (!ex.previewUrl && foundMatch.file.type.startsWith('image/')) {
-              createFastMemoryThumbnail(foundMatch.file).then(thumb => {
+              enqueueMemoryThumbnail(foundMatch.file).then(thumb => {
                 if (thumb) {
                   setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
                   const t = filesRef.current.find(item => item.id === ex.id);
@@ -1743,6 +1825,10 @@ export default function App() {
         setFileObjects(updatedObjs);
         setFiles(mergedFiles);
         setIsLoadingFiles(false);
+        // Clear pendingEmbedTypeRef if called standalone; if called from handleEmbed, handleEmbed resumes right after await
+        if (!validEmbedType) {
+          pendingEmbedTypeRef.current = null;
+        }
         return;
       }
 
@@ -1757,7 +1843,26 @@ export default function App() {
       if (err?.name === 'AbortError') {
         return;
       }
-      console.warn("showDirectoryPicker restricted on this folder:", err);
+      console.warn("showDirectoryPicker restricted:", err);
+      const errMsg = String(err?.message || err || '').toLowerCase();
+      const isPolicyOrFrameBlock =
+        errMsg.includes('cross origin') ||
+        errMsg.includes('sub frame') ||
+        errMsg.includes('permissions policy') ||
+        errMsg.includes('not allowed in this context') ||
+        errMsg.includes('user activation') ||
+        err?.name === 'TypeError';
+
+      if (isPolicyOrFrameBlock) {
+        setFsApiBlocked(true);
+        setErrorModal({
+          isOpen: true,
+          filename: 'Browser Picker Fallback',
+          message: 'এই হোস্ট বা ব্রাউজারে ডিরেক্ট ফোল্ডার API সীমাবদ্ধ। নিচের বাটনে ক্লিক করে সাথে সাথে আপনার ফোল্ডার বা ফাইলগুলো লোড করুন:'
+        });
+        return;
+      }
+
       // Chrome blocks showDirectoryPicker on Windows Desktop / Downloads / Documents folders with SecurityError.
       // However, showOpenFilePicker (Ctrl+A -> Open) is 100% allowed on Desktop & Downloads and provides full direct disk write & rename handles!
       setErrorModal({
@@ -1769,12 +1874,13 @@ export default function App() {
   };
 
   const handleFileSelectDirect = async () => {
-    const isInIframe = typeof window !== 'undefined' && window.self !== window.top;
-    if (isInIframe || typeof window === 'undefined' || !('showOpenFilePicker' in window)) {
-      const input = document.getElementById('file-upload') as HTMLInputElement | null;
+    if (fsApiBlocked || isInIframeSafe() || typeof window === 'undefined' || !('showOpenFilePicker' in window)) {
+      const input = fileInputRef.current || (document.getElementById('file-upload') as HTMLInputElement | null);
       if (input) {
-        input.value = '';
-        input.click();
+        try {
+          input.value = '';
+          input.click();
+        } catch {}
       }
       return;
     }
@@ -1893,11 +1999,21 @@ export default function App() {
     } catch (err: any) {
       setIsLoadingFiles(false);
       if (err?.name === 'AbortError') return;
-      const input = document.getElementById('file-upload') as HTMLInputElement | null;
+      console.warn("showOpenFilePicker restricted, switching to native file input:", err);
+      setFsApiBlocked(true);
+      const input = fileInputRef.current || (document.getElementById('file-upload') as HTMLInputElement | null);
       if (input) {
-        input.value = '';
-        input.click();
+        try {
+          input.value = '';
+          input.click();
+        } catch {}
       }
+      // Show a clean 1-click native label fallback in case browser blocked programmatic input.click() after await
+      setErrorModal({
+        isOpen: true,
+        filename: 'Browser Picker Fallback',
+        message: 'ব্রাউজার সিকিউরিটি পলিসির কারণে ডিরেক্ট ফাইল পিকার ওপেন হয়নি। নিচের বাটনে ক্লিক করে সাথে সাথে আপনার ফাইল বা ফোল্ডার সিলেক্ট করুন:'
+      });
     }
   };
 
@@ -2180,11 +2296,21 @@ export default function App() {
             // STAGE B: Atomically rename the original file in-place on disk via FileSystemFileHandle.move()
             if (typeof (origHandle as any).move === 'function' && targetFilename && targetFilename !== currentDiskName) {
               try {
-                await (origHandle as any).move(targetFilename);
+                if (targetDir) {
+                  await (origHandle as any).move(targetDir, targetFilename);
+                } else {
+                  await (origHandle as any).move(targetFilename);
+                }
                 renamedOnDisk = true;
                 (fileMetadata as any).currentDiskFilename = targetFilename;
-              } catch (moveErr) {
-                console.warn("origHandle.move rename fallback to targetDir:", moveErr);
+              } catch {
+                try {
+                  await (origHandle as any).move(targetFilename);
+                  renamedOnDisk = true;
+                  (fileMetadata as any).currentDiskFilename = targetFilename;
+                } catch (moveErr) {
+                  console.warn("origHandle.move rename fallback to targetDir:", moveErr);
+                }
               }
             } else if (targetFilename === currentDiskName) {
               renamedOnDisk = true;
@@ -2698,6 +2824,10 @@ export default function App() {
     // Multi-worker processing with safe rate-limit pacing so Vision AI processes each image cleanly without 429 quota exhaustion
     const userMaxConcurrency = Math.max(1, Math.min(2, Number(settings?.concurrency) || 2));
     const concurrency = Math.min(userMaxConcurrency, pendingFiles.length);
+    let autoEmbeddedDiskCount = 0;
+    let autoEmbeddedRenamedCount = 0;
+    let autoEmbeddedProcessedCount = 0;
+    let lastAutoEmbeddedFilename = '';
     
     const processNext = async () => {
       while (!stopRef.current && !abortCtrl.signal.aborted && pendingQueueRef.current.length > 0) {
@@ -2849,12 +2979,18 @@ export default function App() {
               filesRef.current[fIndex] = updatedMetadata;
             }
 
-            // In-place disk write immediately when local folder handle or file handle is connected
+            // Auto Embed & in-place disk write immediately when Auto Embed is enabled OR direct disk handle is connected
             const currentDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
             const hasDirectDiskHandle = Boolean(currentDir || fileMetadata.handle || fileHandlesRef.current[fileMetadata.id]);
-            if (hasDirectDiskHandle) {
+            if (genOptionsRef.current.autoEmbed || hasDirectDiskHandle) {
               try {
-                await saveMetadataToLocalFile(fileMetadata.id, updatedMetadata, currentDir, false);
+                const saveRes = await saveMetadataToLocalFile(fileMetadata.id, updatedMetadata, currentDir, false);
+                if (saveRes) {
+                  autoEmbeddedProcessedCount++;
+                  lastAutoEmbeddedFilename = saveRes.filename || updatedMetadata.filename;
+                  if (saveRes.writtenInPlace) autoEmbeddedDiskCount++;
+                  if (saveRes.renamedOnDisk) autoEmbeddedRenamedCount++;
+                }
               } catch (saveErr) {
                 console.warn("Embed metadata save error:", saveErr);
               }
@@ -2926,6 +3062,31 @@ export default function App() {
       files: [...finalFiles]
     };
     setHistory(prev => [newHistoryItem, ...prev].slice(0, 50));
+
+    // Surface Auto-Embed completion result clearly:
+    // - If files were written directly to disk, show quick confirmation popup.
+    // - If Auto Embed was enabled but no disk handle was connected yet (e.g. iframe or native input), show 1-click Direct Disk / ZIP actions.
+    if (genOptionsRef.current.autoEmbed && autoEmbeddedProcessedCount > 0) {
+      setEmbedPopup({
+        isOpen: true,
+        type: effectiveMode === 'vector' ? 'eps' : (effectiveMode === 'video' ? 'video' : (effectiveMode === 'image' ? 'image' : 'all')),
+        total: autoEmbeddedProcessedCount,
+        current: autoEmbeddedProcessedCount,
+        currentFilename: lastAutoEmbeddedFilename || finalFiles[0]?.filename || '',
+        status: 'completed',
+        inPlaceCount: autoEmbeddedDiskCount,
+        renamedDiskCount: autoEmbeddedRenamedCount,
+        message: autoEmbeddedDiskCount > 0
+          ? `Auto-Embedded metadata & renamed ${autoEmbeddedDiskCount} file(s) directly inside original folder on disk!`
+          : `Metadata embedded in memory for ${autoEmbeddedProcessedCount} file(s). Connect disk folder/files or save ZIP below.`
+      });
+      if (autoEmbeddedDiskCount > 0) {
+        setTimeout(() => {
+          setEmbedPopup(prev => (prev.status === 'completed' && prev.inPlaceCount > 0 ? { ...prev, isOpen: false } : prev));
+        }, 3200);
+      }
+    }
+
     showNotification("✓ Bulk metadata generation finished! Click 'Undo' (Ctrl+Z) anytime to revert changes.", "success");
   };
 
@@ -3358,7 +3519,7 @@ export default function App() {
                         fileHandlesRef.current[candidateFiles[0]?.id];
 
     // If neither directory handle nor file handle is connected yet, and we are in a top-level tab, connect folder right now while preserving all generated metadata
-    if (!activeDir && !anyFileHandle && typeof window !== 'undefined' && window.self === window.top && 'showDirectoryPicker' in window) {
+    if (!activeDir && !anyFileHandle && !fsApiBlocked && !isInIframeSafe() && typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
       await handleDirectorySelect(type);
       activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
       // Re-read filesRef.current so newly attached handles from handleDirectorySelect are used!
@@ -3641,9 +3802,12 @@ export default function App() {
   };
 
   const handleFilesAdded = (fileList: FileList | File[], handlesMap?: Record<string, any>) => {
+    const ignoredExts = new Set(['csv', 'txt', 'json', 'jsx', 'js', 'html', 'htm', 'xml', 'pdf', 'zip', 'rar', '7z', 'ini', 'db', 'tmp', 'crswap', 'md', 'log', 'exe', 'dll', 'lnk']);
     const rawFilesArray = Array.from(fileList).filter(f => {
       const lower = (f.name || '').toLowerCase().trim();
-      if (!lower || lower === 'desktop.ini' || lower === 'thumbs.db' || lower === '.ds_store') return false;
+      if (!lower || lower.startsWith('.') || lower === 'desktop.ini' || lower === 'thumbs.db' || lower === '.ds_store') return false;
+      const ext = lower.includes('.') ? (lower.split('.').pop() || '') : '';
+      if (ext && ignoredExts.has(ext)) return false;
       return true;
     });
 
@@ -3727,8 +3891,10 @@ export default function App() {
       // Ensure filename has an extension if Windows hid it
       const displayFilename = file.name.includes('.') ? file.name : `${file.name}.${ext}`;
 
+      // Skip creating disk-backed blob: URLs for huge (>4MB) high-res images so Chrome doesn't decode 25+ 85MP bitmaps at once or lock files on Windows NTFS.
+      // Instead, enqueueMemoryThumbnail generates tiny 160px JPEG thumbnails 2 at a time with zero RAM spike.
       let initialPreviewUrl: string | undefined = undefined;
-      if (isImg || isVid || ext === 'svg') {
+      if ((isImg && (ext === 'svg' || file.size <= 4 * 1024 * 1024)) || isVid) {
         try {
           initialPreviewUrl = URL.createObjectURL(file);
         } catch {}
@@ -3762,9 +3928,9 @@ export default function App() {
         (item as any).parentDirHandle = (file as any).parentDirHandle;
       }
 
-      // Convert disk-backed blob: URLs to in-memory thumbnails immediately so Windows NTFS never locks the file!
+      // Convert/generate lightweight in-memory thumbnails via throttled queue (2 concurrent) so Windows NTFS never locks the file and 85MP folders never freeze!
       if (isImg && ext !== 'svg') {
-        createFastMemoryThumbnail(file).then(memThumb => {
+        enqueueMemoryThumbnail(file).then(memThumb => {
           if (memThumb) {
             if (initialPreviewUrl && initialPreviewUrl.startsWith('blob:')) {
               try { URL.revokeObjectURL(initialPreviewUrl); } catch {}
@@ -4009,6 +4175,7 @@ export default function App() {
         showNotification={showNotification}
         folderName={folderName}
         directoryHandle={directoryHandle}
+        fsApiBlocked={fsApiBlocked}
       />
 
       {/* Settings Modal (Dedicated Clean Dropdown Component) */}
@@ -4188,39 +4355,88 @@ export default function App() {
             {/* If completed without direct folder handle, provide instant 1-click solutions */}
             {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
               <div className="flex flex-col gap-1.5 pt-1.5 border-t border-slate-700/60 mt-1">
-                {typeof window !== 'undefined' && window.self !== window.top ? (
+                {isInIframeSafe() ? (
                   <>
                     <div className="text-[10.5px] text-amber-300 font-semibold leading-snug">
-                      ⚠️ প্রিভিউ আইফ্রেমের ভেতর থেকে ব্রাউজার সরাসরি কম্পিউটারের ডিস্কে রাইট করতে দেয় না। মেইন ফাইলে মেটাডাটা ও রিনেম বসাতে নিচের বাটনে ক্লিক করে New Tab-এ খুলুন (আপনার সব ফাইল ও মেটাডাটা অটোমেটিক চলে যাবে):
+                      ⚠️ প্রিভিউ আইফ্রেমের ভেতর থেকে ব্রাউজার সরাসরি কম্পিউটারের ডিস্কে রাইট করতে দেয় না। মেইন ফাইলে মেটাডাটা ও রিনেম বসাতে New Tab-এ খুলুন অথবা নিচ থেকে Embedded ZIP ডাউনলোড করুন:
                     </div>
                     <a
-                      href={typeof window !== 'undefined' ? window.location.href : '#'}
+                      href={typeof window !== 'undefined' ? (() => {
+                        try {
+                          const u = new URL(window.location.href);
+                          u.searchParams.set('sync', '1');
+                          return u.toString();
+                        } catch {
+                          return window.location.href;
+                        }
+                      })() : '#'}
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={() => setEmbedPopup(prev => ({ ...prev, isOpen: false }))}
                       className="w-full py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs no-underline"
                     >
                       <ExternalLink size={12} />
-                      <span>Open in New Tab to Write Directly to Main Files</span>
+                      <span>Open in New Tab (Direct Disk Write)</span>
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                        handleDownloadZip();
+                      }}
+                      className="w-full py-1.5 px-3 rounded bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+                    >
+                      <Download size={12} />
+                      <span>Download Embedded & Renamed (.ZIP)</span>
+                    </button>
                   </>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                      await handleDirectorySelect();
-                      const dirNow = directoryHandleRef.current || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-                      if (dirNow) {
-                        await handleEmbed(embedPopup.type === 'single' ? 'all' : embedPopup.type);
-                      }
-                    }}
-                    className="w-full py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                    title="Connect your working folder to save directly into original files on disk"
-                  >
-                    <FolderCheck size={12} />
-                    <span>Select Folder to Save Directly on Disk</span>
-                  </button>
+                  <>
+                    {!fsApiBlocked && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                            await handleDirectorySelect();
+                            const dirNow = directoryHandleRef.current || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+                            if (dirNow) {
+                              await handleEmbed(embedPopup.type === 'single' ? 'all' : embedPopup.type);
+                            }
+                          }}
+                          className="w-full py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+                          title="Connect your working folder to save directly into original files on disk"
+                        >
+                          <FolderCheck size={12} />
+                          <span>Select Folder to Save Directly on Disk</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pendingEmbedTypeRef.current = embedPopup.type === 'single' ? 'all' : embedPopup.type;
+                            setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                            handleFileSelectDirect();
+                          }}
+                          className="w-full py-1.5 px-3 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+                          title="Desktop বা Downloads ফোল্ডারের ফাইল সরাসরি রাইট করতে Ctrl+A দিয়ে সব ফাইল সিলেক্ট করুন"
+                        >
+                          <Upload size={12} />
+                          <span>Select Desktop/Downloads Files (Ctrl+A Direct Write)</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                        handleDownloadZip();
+                      }}
+                      className="w-full py-1.5 px-3 rounded bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
+                    >
+                      <Download size={12} />
+                      <span>Download Embedded & Renamed (.ZIP)</span>
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -4436,6 +4652,24 @@ export default function App() {
               </div>
 
               <div className="pt-2 flex flex-col gap-2">
+                {errorModal.filename.includes('Browser Picker Fallback') && (
+                  <>
+                    <label
+                      htmlFor="file-upload"
+                      onClick={() => setErrorModal(prev => ({ ...prev, isOpen: false }))}
+                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 text-white text-[11.5px] font-black uppercase tracking-wider rounded-sm transition-all shadow-lg text-center cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      📄 SELECT FILE (ফাইল সিলেক্ট করুন)
+                    </label>
+                    <label
+                      htmlFor="folder-upload"
+                      onClick={() => setErrorModal(prev => ({ ...prev, isOpen: false }))}
+                      className="w-full py-2.5 bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-black uppercase tracking-wider rounded-sm transition-all shadow-lg text-center cursor-pointer flex items-center justify-center gap-1.5"
+                    >
+                      📂 SELECT FOLDER (পুরো ফোল্ডার লোড করুন)
+                    </label>
+                  </>
+                )}
                 {errorModal.filename.includes('Folder Permission') && (
                   <>
                     <button
@@ -4463,7 +4697,7 @@ export default function App() {
                       }}
                       className="w-full py-2.5 bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-black uppercase tracking-wider rounded-sm transition-all shadow-lg cursor-pointer"
                     >
-                      📁 অন্য ফোল্ডার সিলেক্ট করুন (Desktop / D: Drive - Full Folder Permission)
+                      📁 অন্য ফোল্ডার সিলেক্ট করুন (D: Drive - Full Folder Permission)
                     </button>
                   </>
                 )}
@@ -5003,6 +5237,7 @@ export default function App() {
       )}
 
       <input 
+        ref={fileInputRef}
         type="file" 
         id="file-upload" 
         multiple 
@@ -5021,6 +5256,7 @@ export default function App() {
         }}
       />
       <input 
+        ref={folderInputRef}
         type="file" 
         id="folder-upload" 
         {...{ webkitdirectory: "", directory: "" }}

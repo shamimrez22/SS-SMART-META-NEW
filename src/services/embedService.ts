@@ -272,7 +272,7 @@ export function createXmpApp1Block(xmpString: string): Uint8Array {
 
 // Insert custom APP segments into JPEG after SOI and APP0
 function insertSegmentsIntoJpeg(jpegBytes: Uint8Array, segmentsToInsert: Uint8Array[]): Uint8Array {
-  if (jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) {
+  if (jpegBytes.length < 4 || jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) {
     return jpegBytes; // Not a valid JPEG
   }
 
@@ -281,41 +281,61 @@ function insertSegmentsIntoJpeg(jpegBytes: Uint8Array, segmentsToInsert: Uint8Ar
   let cur = 0;
   let pos = 2;
 
-  while (pos < jpegBytes.length - 4) {
-    if (jpegBytes[pos] === 0xFF) {
-      const marker = jpegBytes[pos + 1];
-      if (marker === 0xDA || marker === 0xD9) {
-        // Start of scan (SOS) or EOI
-        break;
-      }
-      const segLen = (jpegBytes[pos + 2] << 8) | jpegBytes[pos + 3];
-      const nextPos = pos + 2 + segLen;
+  while (pos < jpegBytes.length - 1) {
+    if (jpegBytes[pos] !== 0xFF) {
+      pos++;
+      continue;
+    }
 
-      let isOldMetadata = false;
-      if (marker === 0xE1) {
-        // Check for Exif APP1 or XMP APP1
-        const headerSub = jpegBytes.subarray(pos + 4, Math.min(jpegBytes.length, pos + 4 + 32));
-        const headerStr = String.fromCharCode(...headerSub);
-        if (headerStr.startsWith('Exif\0\0') || headerStr.startsWith('http://ns.adobe.com/xap/1.0/')) {
-          isOldMetadata = true;
-        }
-      } else if (marker === 0xED && segLen > 15) {
-        // IPTC APP13
-        const headerSub = jpegBytes.subarray(pos + 4, Math.min(jpegBytes.length, pos + 4 + 16));
-        const headerStr = String.fromCharCode(...headerSub);
-        if (headerStr.startsWith('Photoshop 3.0')) {
-          isOldMetadata = true;
-        }
-      }
-
-      if (isOldMetadata) {
-        cleanParts.push(jpegBytes.subarray(cur, pos));
-        cur = nextPos;
-      }
-      pos = nextPos;
-    } else {
+    const markerStart = pos;
+    // Skip any repeated 0xFF fill bytes (allowed by JPEG spec)
+    while (pos + 1 < jpegBytes.length && jpegBytes[pos + 1] === 0xFF) {
       pos++;
     }
+    if (pos + 1 >= jpegBytes.length) break;
+
+    const marker = jpegBytes[pos + 1];
+    // Start of scan (SOS = 0xDA) or End of Image (EOI = 0xD9): metadata segments end here
+    if (marker === 0xDA || marker === 0xD9) {
+      break;
+    }
+    // Standalone markers without length bytes (stuffed 0x00, TEM 0x01, RST0..7 0xD0..0xD7, SOI 0xD8)
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD8)) {
+      pos += 2;
+      continue;
+    }
+
+    if (pos + 3 >= jpegBytes.length) break;
+    const segLen = (jpegBytes[pos + 2] << 8) | jpegBytes[pos + 3];
+    if (segLen < 2 || pos + 2 + segLen > jpegBytes.length) {
+      break;
+    }
+    const nextPos = pos + 2 + segLen;
+
+    let isOldMetadata = false;
+    if (marker === 0xE1 && segLen >= 8) {
+      // Check for Exif APP1 or XMP APP1
+      const headerSub = jpegBytes.subarray(pos + 4, Math.min(nextPos, pos + 4 + 32));
+      let headerStr = '';
+      for (let i = 0; i < headerSub.length; i++) headerStr += String.fromCharCode(headerSub[i]);
+      if (headerStr.startsWith('Exif\0\0') || headerStr.startsWith('http://ns.adobe.com/xap/1.0/')) {
+        isOldMetadata = true;
+      }
+    } else if (marker === 0xED && segLen > 15) {
+      // IPTC APP13
+      const headerSub = jpegBytes.subarray(pos + 4, Math.min(nextPos, pos + 4 + 16));
+      let headerStr = '';
+      for (let i = 0; i < headerSub.length; i++) headerStr += String.fromCharCode(headerSub[i]);
+      if (headerStr.startsWith('Photoshop 3.0')) {
+        isOldMetadata = true;
+      }
+    }
+
+    if (isOldMetadata) {
+      cleanParts.push(jpegBytes.subarray(cur, markerStart));
+      cur = nextPos;
+    }
+    pos = nextPos;
   }
   cleanParts.push(jpegBytes.subarray(cur));
 
@@ -330,9 +350,11 @@ function insertSegmentsIntoJpeg(jpegBytes: Uint8Array, segmentsToInsert: Uint8Ar
 
   // Find insert position (immediately after APP0 JFIF if present, otherwise immediately after SOI)
   let targetInsert = 2;
-  if (cleanJpeg[2] === 0xFF && cleanJpeg[3] === 0xE0) {
+  if (cleanJpeg.length >= 6 && cleanJpeg[2] === 0xFF && cleanJpeg[3] === 0xE0) {
     const jfifLen = (cleanJpeg[4] << 8) | cleanJpeg[5];
-    targetInsert = 2 + 2 + jfifLen;
+    if (jfifLen >= 2 && 4 + jfifLen <= cleanJpeg.length) {
+      targetInsert = 2 + 2 + jfifLen;
+    }
   }
 
   const addedLen = segmentsToInsert.reduce((s, seg) => s + seg.length, 0);
@@ -442,9 +464,26 @@ export async function embedMetadataInImageBlob(
     let preservedOrientation: number | undefined;
     try {
       let scanPos = 2;
-      while (scanPos < jpegBytes.length - 4) {
-        if (jpegBytes[scanPos] === 0xFF && jpegBytes[scanPos + 1] === 0xE1) {
-          const sLen = (jpegBytes[scanPos + 2] << 8) | jpegBytes[scanPos + 3];
+      while (scanPos < jpegBytes.length - 1) {
+        if (jpegBytes[scanPos] !== 0xFF) {
+          scanPos++;
+          continue;
+        }
+        while (scanPos + 1 < jpegBytes.length && jpegBytes[scanPos + 1] === 0xFF) {
+          scanPos++;
+        }
+        if (scanPos + 1 >= jpegBytes.length) break;
+        const m = jpegBytes[scanPos + 1];
+        if (m === 0xDA || m === 0xD9) break;
+        if (m === 0x00 || m === 0x01 || (m >= 0xD0 && m <= 0xD8)) {
+          scanPos += 2;
+          continue;
+        }
+        if (scanPos + 3 >= jpegBytes.length) break;
+        const sLen = (jpegBytes[scanPos + 2] << 8) | jpegBytes[scanPos + 3];
+        if (sLen < 2 || scanPos + 2 + sLen > jpegBytes.length) break;
+
+        if (m === 0xE1 && sLen >= 8) {
           const idBytes = jpegBytes.subarray(scanPos + 4, Math.min(jpegBytes.length, scanPos + 10));
           let id = '';
           for (let i = 0; i < idBytes.length; i++) id += String.fromCharCode(idBytes[i]);
@@ -463,12 +502,8 @@ export async function embedMetadataInImageBlob(
             }
             break;
           }
-          scanPos += 2 + sLen;
-        } else if (jpegBytes[scanPos] === 0xFF && (jpegBytes[scanPos + 1] === 0xDA || jpegBytes[scanPos + 1] === 0xD9)) {
-          break;
-        } else {
-          scanPos++;
         }
+        scanPos += 2 + sLen;
       }
     } catch {
       // ignore parse errors, start fresh
