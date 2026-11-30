@@ -1923,6 +1923,15 @@ export default function App() {
 
       for (const fh of fileHandles) {
         try {
+          // Request readwrite permission right inside the user pick gesture so Auto-Embed & 1-click Embed write directly to disk without extra prompts!
+          if (typeof fh.queryPermission === 'function') {
+            try {
+              const qp = await fh.queryPermission({ mode: 'readwrite' });
+              if (qp !== 'granted' && typeof fh.requestPermission === 'function') {
+                await fh.requestPermission({ mode: 'readwrite' });
+              }
+            } catch {}
+          }
           const f: File = await fh.getFile();
           (f as any).handle = fh;
           pickedFiles.push(f);
@@ -2015,9 +2024,8 @@ export default function App() {
         const autoEmbed = pendingEmbedTypeRef.current;
         if (autoEmbed || mergedFiles.some(f => f.title && f.title.trim().length > 0)) {
           pendingEmbedTypeRef.current = null;
-          setTimeout(() => {
-            handleEmbed(autoEmbed || 'all');
-          }, 80);
+          // Invoke handleEmbed directly without setTimeout so Chrome preserves active user gesture for disk write!
+          await handleEmbed(autoEmbed || 'all');
         }
         return;
       }
@@ -2142,6 +2150,8 @@ export default function App() {
     blob: Blob; 
     companionBlob?: Blob | null;
     companionFilename?: string;
+    companionId?: string | null;
+    companionWrittenInPlace?: boolean;
     filename: string; 
     title?: string; 
     description?: string; 
@@ -2296,8 +2306,10 @@ export default function App() {
 
       let writtenInPlace = false;
       let renamedOnDisk = false;
-      const companionJpgBlobResult: Blob | null = null;
-      const companionJpgFilenameResult: string | undefined = undefined;
+      let companionJpgBlobResult: Blob | null = null;
+      let companionJpgFilenameResult: string | undefined = undefined;
+      let companionWorkspaceId: string | null = null;
+      let companionWrittenOnDisk = false;
 
       // Only write to disk if we have valid non-empty embedded file bytes
       if (outputBlob && outputBlob.size > 100) {
@@ -2399,6 +2411,173 @@ export default function App() {
           }
         }
 
+        // STAGE D (FREEPIK VECTOR + PREVIEW JPG PAIR SYNC):
+        // When embedding an EPS/AI/SVG vector, automatically locate any matching companion preview JPG/JPEG
+        // (e.g. "1 (1).jpg" matching "1 (1).eps"), embed the EXACT SAME Freepik-compliant IPTC + XMP + EXIF
+        // metadata into it, and rename it to match the EPS basename so Freepik auto-populates Title & Keywords!
+        const lowerExt = extPart.replace(/^\./, '').toLowerCase();
+        if (['eps', 'ai', 'svg'].includes(lowerExt)) {
+          try {
+            const origBaseNames = Array.from(new Set(
+              [currentDiskName, originalFilename, fileMetadata.originalFilename, (fileMetadata as any).initialDiskFilename]
+                .filter(Boolean)
+                .map(n => String(n).replace(/\.[^/.]+$/, '').trim())
+                .filter(Boolean)
+            ));
+            const finalStemPart = targetFilename.replace(/\.[^/.]+$/, '');
+            const targetJpgFilename = `${finalStemPart}.jpg`;
+
+            let compFile: File | null = null;
+            let compHandle: any = null;
+            let compOriginalName = '';
+            let compWorkspaceItem: StockMetadata | undefined = undefined;
+
+            // 1. Check loaded workspace items for a matching JPG/JPEG preview
+            for (const candBase of origBaseNames) {
+              const candLower = candBase.toLowerCase();
+              compWorkspaceItem = filesRef.current.find(other => {
+                if (other.id === id) return false;
+                const oExt = (other.fileType || other.filename.split('.').pop() || '').toLowerCase();
+                if (!['jpg', 'jpeg'].includes(oExt)) return false;
+                const oNames = [other.originalFilename, (other as any).initialDiskFilename, (other as any).currentDiskFilename, other.filename]
+                  .filter(Boolean)
+                  .map(n => String(n).replace(/\.[^/.]+$/, '').trim().toLowerCase());
+                return oNames.includes(candLower);
+              });
+              if (compWorkspaceItem) {
+                compFile = fileObjectsRef.current[compWorkspaceItem.id] || fileObjects[compWorkspaceItem.id] || null;
+                compHandle = compWorkspaceItem.handle || fileHandlesRef.current[compWorkspaceItem.id] || (compFile as any)?.handle || null;
+                compOriginalName = (compWorkspaceItem as any).currentDiskFilename || compWorkspaceItem.originalFilename || compWorkspaceItem.filename;
+                break;
+              }
+            }
+
+            // 2. Check targetDir directly on disk for a matching .jpg/.jpeg preview (even if user only loaded Vector tab!)
+            if ((!compFile || !compHandle) && targetDir && typeof targetDir.getFileHandle === 'function') {
+              const jpgExts = ['.jpg', '.jpeg', '.JPG', '.JPEG'];
+              for (const candBase of origBaseNames) {
+                if (compHandle && compFile) break;
+                for (const je of jpgExts) {
+                  try {
+                    const fh = await targetDir.getFileHandle(`${candBase}${je}`);
+                    if (fh) {
+                      compHandle = fh;
+                      compOriginalName = fh.name || `${candBase}${je}`;
+                      if (!compFile && typeof fh.getFile === 'function') {
+                        compFile = await fh.getFile();
+                      }
+                      break;
+                    }
+                  } catch {}
+                }
+              }
+            }
+
+            if (compFile && compFile.size > 100) {
+              const embeddedCompJpg = await embedMetadataInImageBlob(compFile, {
+                title: titleVal,
+                description: descVal,
+                keywords: kwVal,
+                category: catVal,
+                rating: ratingVal
+              });
+              companionJpgBlobResult = embeddedCompJpg;
+              companionJpgFilenameResult = targetJpgFilename;
+
+              // Write & rename companion JPG in-place on disk so Freepik pairs & auto-fills Title + Keywords
+              let compWritten = false;
+              let compRenamed = false;
+              if (compHandle && typeof compHandle.createWritable === 'function') {
+                try {
+                  if (typeof compHandle.queryPermission === 'function') {
+                    const qp = await compHandle.queryPermission({ mode: 'readwrite' });
+                    if (qp !== 'granted' && typeof compHandle.requestPermission === 'function') {
+                      await compHandle.requestPermission({ mode: 'readwrite' });
+                    }
+                  }
+                  const cw = await compHandle.createWritable({ keepExistingData: false });
+                  await cw.write(embeddedCompJpg);
+                  await cw.close();
+                  compWritten = true;
+                  if (typeof (compHandle as any).move === 'function' && targetJpgFilename !== compOriginalName) {
+                    try {
+                      if (targetDir) await (compHandle as any).move(targetDir, targetJpgFilename);
+                      else await (compHandle as any).move(targetJpgFilename);
+                      compRenamed = true;
+                    } catch {
+                      try {
+                        await (compHandle as any).move(targetJpgFilename);
+                        compRenamed = true;
+                      } catch {}
+                    }
+                  } else if (targetJpgFilename === compOriginalName) {
+                    compRenamed = true;
+                  }
+                } catch {}
+              }
+
+              if ((!compWritten || !compRenamed) && targetDir && typeof targetDir.getFileHandle === 'function') {
+                try {
+                  const newCompHandle = await targetDir.getFileHandle(targetJpgFilename, { create: true });
+                  if (newCompHandle && typeof newCompHandle.createWritable === 'function') {
+                    const cw = await newCompHandle.createWritable({ keepExistingData: false });
+                    await cw.write(embeddedCompJpg);
+                    await cw.close();
+                    compWritten = true;
+                    compHandle = newCompHandle;
+                    if (compOriginalName && compOriginalName.toLowerCase() !== targetJpgFilename.toLowerCase()) {
+                      try {
+                        await targetDir.removeEntry(compOriginalName);
+                        compRenamed = true;
+                      } catch {}
+                    }
+                  }
+                } catch {}
+              }
+
+              // Sync companion JPG row in workspace table if it was also loaded
+              if (compWorkspaceItem) {
+                companionWorkspaceId = compWorkspaceItem.id;
+                companionWrittenOnDisk = compWritten;
+                const updatedCompFile = new File([embeddedCompJpg], targetJpgFilename, { type: 'image/jpeg' });
+                if (compHandle) (updatedCompFile as any).handle = compHandle;
+                if (targetDir) (updatedCompFile as any).parentDirHandle = targetDir;
+                fileObjectsRef.current[compWorkspaceItem.id] = updatedCompFile;
+                setFileObjects(prev => ({ ...prev, [compWorkspaceItem!.id]: updatedCompFile }));
+                if (compHandle) fileHandlesRef.current[compWorkspaceItem.id] = compHandle;
+                const compIdx = filesRef.current.findIndex(x => x.id === compWorkspaceItem!.id);
+                if (compIdx !== -1) {
+                  filesRef.current[compIdx] = {
+                    ...filesRef.current[compIdx],
+                    title: titleVal,
+                    description: descVal,
+                    keywords: kwVal,
+                    category: catVal,
+                    rating: ratingVal,
+                    filename: targetJpgFilename,
+                    status: compWritten ? 'saved' : 'completed',
+                    handle: compHandle || filesRef.current[compIdx].handle
+                  };
+                  if (compWritten) (filesRef.current[compIdx] as any).currentDiskFilename = targetJpgFilename;
+                }
+                setFiles(prev => prev.map(x => x.id === compWorkspaceItem!.id ? {
+                  ...x,
+                  title: titleVal,
+                  description: descVal,
+                  keywords: kwVal,
+                  category: catVal,
+                  rating: ratingVal,
+                  filename: targetJpgFilename,
+                  status: compWritten ? 'saved' : 'completed',
+                  handle: compHandle || x.handle
+                } : x));
+              }
+            }
+          } catch (compErr) {
+            console.warn("Freepik companion JPG sync warning:", compErr);
+          }
+        }
+
         // Update in-memory file object with the embedded bytes
         const updatedFile = new File([outputBlob], targetFilename, { type: actualFile ? actualFile.type : 'image/jpeg' });
         if (origHandle) (updatedFile as any).handle = origHandle;
@@ -2452,6 +2631,8 @@ export default function App() {
         blob: outputBlob,
         companionBlob: companionJpgBlobResult,
         companionFilename: companionJpgFilenameResult,
+        companionId: companionWorkspaceId,
+        companionWrittenInPlace: companionWrittenOnDisk,
         filename: targetFilename,
         title: titleVal,
         description: descVal,
@@ -3091,10 +3272,9 @@ export default function App() {
     };
     setHistory(prev => [newHistoryItem, ...prev].slice(0, 50));
 
-    // Surface Auto-Embed completion result clearly:
-    // - If files were written directly to disk, show quick confirmation popup.
-    // - If Auto Embed was enabled but no disk handle was connected yet (e.g. iframe or native input), show 1-click Direct Disk / ZIP actions.
-    if (genOptionsRef.current.autoEmbed && autoEmbeddedProcessedCount > 0) {
+    // Only show quick auto-dismissing confirmation popup when files were actually written to disk in-place.
+    // Never interrupt the user with the 3-button popup when no disk handle was connected yet.
+    if (genOptionsRef.current.autoEmbed && autoEmbeddedDiskCount > 0) {
       setEmbedPopup({
         isOpen: true,
         type: effectiveMode === 'vector' ? 'eps' : (effectiveMode === 'video' ? 'video' : (effectiveMode === 'image' ? 'image' : 'all')),
@@ -3104,15 +3284,11 @@ export default function App() {
         status: 'completed',
         inPlaceCount: autoEmbeddedDiskCount,
         renamedDiskCount: autoEmbeddedRenamedCount,
-        message: autoEmbeddedDiskCount > 0
-          ? `Auto-Embedded metadata & renamed ${autoEmbeddedDiskCount} file(s) directly inside original folder on disk!`
-          : `Metadata embedded in memory for ${autoEmbeddedProcessedCount} file(s). Connect disk folder/files or save ZIP below.`
+        message: `Auto-Embedded metadata & renamed ${autoEmbeddedDiskCount} file(s) directly inside original folder on disk!`
       });
-      if (autoEmbeddedDiskCount > 0) {
-        setTimeout(() => {
-          setEmbedPopup(prev => (prev.status === 'completed' && prev.inPlaceCount > 0 ? { ...prev, isOpen: false } : prev));
-        }, 3200);
-      }
+      setTimeout(() => {
+        setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
+      }, 2400);
     }
 
     showNotification("✓ Bulk metadata generation finished! Click 'Undo' (Ctrl+Z) anytime to revert changes.", "success");
@@ -3576,14 +3752,38 @@ export default function App() {
       message: `Embedding IPTC, EXIF & XMP and renaming ${candidateFiles.length} file(s)...`,
     });
 
+    // Process vectors before images so Stage D syncs each EPS's companion preview JPG with the exact matching title/keywords/basename first
+    const orderedCandidates = [...candidateFiles].sort((a, b) => {
+      const aExt = (a.filename || a.originalFilename || '').split('.').pop()?.toLowerCase() || '';
+      const bExt = (b.filename || b.originalFilename || '').split('.').pop()?.toLowerCase() || '';
+      const aVec = ['eps', 'ai', 'svg'].includes(aExt) ? 0 : 1;
+      const bVec = ['eps', 'ai', 'svg'].includes(bExt) ? 0 : 1;
+      return aVec - bVec;
+    });
+
     let inPlaceCount = 0;
     let renamedDiskCount = 0;
     let downloadedCount = 0;
     const embeddedBlobs: { id: string; filename: string; blob: Blob }[] = [];
+    const seenEmbeddedNames = new Set<string>();
+    const syncedCompanionIds = new Set<string>();
     const processedVideoFiles: StockMetadata[] = [];
 
-    for (let i = 0; i < candidateFiles.length; i++) {
-      const file = candidateFiles[i];
+    const pushUniqueBlob = (entry: { id: string; filename: string; blob: Blob }) => {
+      const key = entry.filename.toLowerCase();
+      if (!seenEmbeddedNames.has(key)) {
+        seenEmbeddedNames.add(key);
+        embeddedBlobs.push(entry);
+      }
+    };
+
+    for (let i = 0; i < orderedCandidates.length; i++) {
+      const baseFile = orderedCandidates[i];
+      if (syncedCompanionIds.has(baseFile.id)) {
+        // Already embedded, synced, and renamed alongside its paired EPS vector in Stage D
+        continue;
+      }
+      const file = filesRef.current.find(f => f.id === baseFile.id) || baseFile;
       setEmbedPopup(prev => ({
         ...prev,
         current: i + 1,
@@ -3605,20 +3805,27 @@ export default function App() {
         downloadedCount++;
       }
       if (res && res.blob) {
-        embeddedBlobs.push({ id: file.id, filename: finalFilename, blob: res.blob });
+        pushUniqueBlob({ id: file.id, filename: finalFilename, blob: res.blob });
+      }
+      if (res && res.companionId) {
+        syncedCompanionIds.add(res.companionId);
+        if (res.companionWrittenInPlace) {
+          inPlaceCount++;
+        }
       }
       if (res && res.companionBlob && res.companionFilename) {
-        embeddedBlobs.push({ id: `${file.id}_comp_jpg`, filename: res.companionFilename, blob: res.companionBlob });
+        pushUniqueBlob({ id: `${file.id}_comp_jpg`, filename: res.companionFilename, blob: res.companionBlob });
       }
 
+      const latestRef = filesRef.current.find(f => f.id === file.id) || file;
       const updatedFileMeta: StockMetadata = { 
-        ...file, 
+        ...latestRef, 
         status: (res && res.writtenInPlace) ? 'saved' : 'completed', 
         filename: finalFilename,
-        currentDiskFilename: (res && res.renamedOnDisk) ? finalFilename : file.currentDiskFilename,
-        title: res?.title || file.title,
-        description: res?.description || file.description,
-        keywords: res?.keywords || file.keywords,
+        currentDiskFilename: (res && res.renamedOnDisk) ? finalFilename : latestRef.currentDiskFilename,
+        title: res?.title || latestRef.title,
+        description: res?.description || latestRef.description,
+        keywords: res?.keywords || latestRef.keywords,
         errorMessage: undefined 
       };
 
@@ -3692,19 +3899,40 @@ export default function App() {
       renamedDiskCount,
       message: inPlaceCount > 0
         ? `Successfully embedded metadata & renamed ${inPlaceCount} file(s) directly inside original folder on disk!`
-        : `Successfully embedded & generated ${candidateFiles.length} file(s)!`,
+        : `Embedded ${candidateFiles.length} file(s) — saving directly...`,
     }));
 
     if (inPlaceCount > 0) {
+      setTimeout(() => {
+        setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
+      }, 2200);
       showNotification(
         `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে সরাসরি মেটাডাটা ও রিনেম সেভ সম্পন্ন হয়েছে!`, 
         'success'
       );
+    } else if (embeddedBlobs.length > 0) {
+      // Browser could not write in-place (e.g. iframe or no disk handle): immediately deliver the embedded file(s) without showing the 3-button wall!
+      setTimeout(() => {
+        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+      }, 900);
+      if (embeddedBlobs.length === 1) {
+        triggerDirectFileDownload(embeddedBlobs[0].blob, embeddedBlobs[0].filename);
+      } else {
+        try {
+          const zip = new JSZip();
+          for (const item of embeddedBlobs) {
+            zip.file(item.filename, item.blob);
+          }
+          const zipBlob = await zip.generateAsync({ type: 'blob' });
+          triggerDirectFileDownload(zipBlob, `SS_SMART_META_Embedded_${Date.now()}.zip`);
+        } catch (zipErr) {
+          console.warn("Fallback embedded ZIP packaging failed:", zipErr);
+        }
+      }
     } else {
-      showNotification(
-        `⚠️ ডিরেক্ট ফোল্ডার পারমিশন ছাড়া ব্রাউজার মূল ফাইলে লিখতে পারে না। মূল ফাইলে সরাসরি সেভ করতে "NEW TAB"-এ ওপেন করে "SELECT FILE" (Ctrl+A) অথবা "SELECT FOLDER" ব্যবহার করুন।`, 
-        'info'
-      );
+      setTimeout(() => {
+        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+      }, 1500);
     }
   };
 
@@ -4073,38 +4301,50 @@ export default function App() {
     e.preventDefault();
     setIsDragging(false);
 
-    const handlesMap: Record<string, any> = {};
-    const droppedDirFiles: File[] = [];
-
+    // Snapshot dataTransfer.files and launch getAsFileSystemHandle() calls synchronously BEFORE any await
+    // (Chrome clears DataTransferItemList immediately after the first await!)
+    const fallbackDroppedFiles = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    const handlePromises: Promise<any>[] = [];
     if (e.dataTransfer.items && e.dataTransfer.items.length > 0) {
       for (let i = 0; i < e.dataTransfer.items.length; i++) {
         const item = e.dataTransfer.items[i];
         if (typeof (item as any).getAsFileSystemHandle === 'function') {
+          handlePromises.push(
+            Promise.resolve((item as any).getAsFileSystemHandle()).catch(() => null)
+          );
+        }
+      }
+    }
+
+    const handlesMap: Record<string, any> = {};
+    const droppedDirFiles: File[] = [];
+    const resolvedHandles = await Promise.all(handlePromises);
+
+    for (const h of resolvedHandles) {
+      if (!h) continue;
+      try {
+        if (h.kind === 'file') {
+          handlesMap[h.name] = h;
+          handlesMap[h.name.toLowerCase()] = h;
+        } else if (h.kind === 'directory') {
+          setDirectoryHandle(h);
+          directoryHandleRef.current = h;
+          if (typeof window !== 'undefined') (window as any).__ss_active_dir = h;
+          setFolderName(h.name);
           try {
-            const h = await (item as any).getAsFileSystemHandle();
-            if (h && h.kind === 'file') {
-              handlesMap[h.name] = h;
-              handlesMap[h.name.toLowerCase()] = h;
-            } else if (h && h.kind === 'directory') {
-              setDirectoryHandle(h);
-              directoryHandleRef.current = h;
-              if (typeof window !== 'undefined') (window as any).__ss_active_dir = h;
-              setFolderName(h.name);
-              try {
-                for await (const entry of h.values()) {
-                  if (entry.kind === 'file') {
-                    const df = await entry.getFile();
-                    (df as any).handle = entry;
-                    handlesMap[df.name] = entry;
-                    handlesMap[df.name.toLowerCase()] = entry;
-                    droppedDirFiles.push(df);
-                  }
-                }
-              } catch {}
+            for await (const entry of h.values()) {
+              if (entry.kind === 'file') {
+                const df = await entry.getFile();
+                (df as any).handle = entry;
+                (df as any).parentDirHandle = h;
+                handlesMap[df.name] = entry;
+                handlesMap[df.name.toLowerCase()] = entry;
+                droppedDirFiles.push(df);
+              }
             }
           } catch {}
         }
-      }
+      } catch {}
     }
 
     if (droppedDirFiles.length > 0) {
@@ -4112,8 +4352,8 @@ export default function App() {
       return;
     }
 
-    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      handleFilesAdded(e.dataTransfer.files, handlesMap);
+    if (fallbackDroppedFiles.length > 0) {
+      handleFilesAdded(fallbackDroppedFiles, handlesMap);
     }
   };
 
@@ -4379,95 +4619,6 @@ export default function App() {
                   : 'IPTC/EXIF/XMP'}
               </span>
             </div>
-
-            {/* If completed without direct folder handle, provide instant 1-click solutions */}
-            {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
-              <div className="flex flex-col gap-1.5 pt-1.5 border-t border-slate-700/60 mt-1">
-                {isInIframeSafe() ? (
-                  <>
-                    <div className="text-[10.5px] text-amber-300 font-semibold leading-snug">
-                      ⚠️ প্রিভিউ আইফ্রেমের ভেতর থেকে ব্রাউজার সরাসরি কম্পিউটারের ডিস্কে রাইট করতে দেয় না। মেইন ফাইলে মেটাডাটা ও রিনেম বসাতে New Tab-এ খুলুন অথবা নিচ থেকে Embedded ZIP ডাউনলোড করুন:
-                    </div>
-                    <a
-                      href={typeof window !== 'undefined' ? (() => {
-                        try {
-                          const u = new URL(window.location.href);
-                          u.searchParams.set('sync', '1');
-                          return u.toString();
-                        } catch {
-                          return window.location.href;
-                        }
-                      })() : '#'}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setEmbedPopup(prev => ({ ...prev, isOpen: false }))}
-                      className="w-full py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs no-underline"
-                    >
-                      <ExternalLink size={12} />
-                      <span>Open in New Tab (Direct Disk Write)</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                        handleDownloadZip();
-                      }}
-                      className="w-full py-1.5 px-3 rounded bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                    >
-                      <Download size={12} />
-                      <span>Download Embedded & Renamed (.ZIP)</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    {!fsApiBlocked && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                            await handleDirectorySelect();
-                            const dirNow = directoryHandleRef.current || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-                            if (dirNow) {
-                              await handleEmbed(embedPopup.type === 'single' ? 'all' : embedPopup.type);
-                            }
-                          }}
-                          className="w-full py-1.5 px-3 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                          title="Connect your working folder to save directly into original files on disk"
-                        >
-                          <FolderCheck size={12} />
-                          <span>Select Folder to Save Directly on Disk</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            pendingEmbedTypeRef.current = embedPopup.type === 'single' ? 'all' : embedPopup.type;
-                            setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                            handleFileSelectDirect();
-                          }}
-                          className="w-full py-1.5 px-3 rounded bg-amber-600 hover:bg-amber-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                          title="Desktop বা Downloads ফোল্ডারের ফাইল সরাসরি রাইট করতে Ctrl+A দিয়ে সব ফাইল সিলেক্ট করুন"
-                        >
-                          <Upload size={12} />
-                          <span>Select Desktop/Downloads Files (Ctrl+A Direct Write)</span>
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                        handleDownloadZip();
-                      }}
-                      className="w-full py-1.5 px-3 rounded bg-blue-600 hover:bg-blue-500 text-white font-bold text-[10.5px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                    >
-                      <Download size={12} />
-                      <span>Download Embedded & Renamed (.ZIP)</span>
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
 
           </div>
         </div>

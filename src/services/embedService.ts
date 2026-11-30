@@ -86,7 +86,32 @@ function createItxtChunk(keyword: string, text: string): Uint8Array {
   return createPngChunk('iTXt', data);
 }
 
-// Generate Adobe Standard XMP Packet string (Fully compliant with Adobe Photoshop, Bridge, Lightroom & Stock agencies)
+// Cleanly trim text at a word boundary without chopping words in half (e.g. Freepik 100-char title limit)
+function trimAtWordBoundary(str: string, maxLen: number): string {
+  const clean = (str || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(' ');
+  const trimmed = (lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut).trim();
+  return trimmed.replace(/[,;:\-–—]+$/, '').trim();
+}
+
+function parseCleanKeywords(raw?: string, maxCount: number = 50): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of (raw || '').split(',')) {
+    const k = part.replace(/\s+/g, ' ').trim();
+    if (!k) continue;
+    const key = k.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(k.length > 64 ? trimAtWordBoundary(k, 64) : k);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+// Generate Adobe Standard XMP Packet string (Fully compliant with Freepik, Adobe Stock, Shutterstock, Photoshop & Bridge)
 export function createXmpPacket(
   metadata: {
     title?: string;
@@ -97,13 +122,11 @@ export function createXmpPacket(
   },
   mimeType: string = 'image/jpeg'
 ): string {
-  const title = escapeXml(metadata.title || '');
-  const description = escapeXml(metadata.description || metadata.title || '');
+  const safeTitle = trimAtWordBoundary(metadata.title || '', 100);
+  const title = escapeXml(safeTitle);
+  const description = escapeXml((metadata.description || safeTitle || '').trim());
   const category = escapeXml(metadata.category || 'Commercial');
-  const keywordsList = (metadata.keywords || '')
-    .split(',')
-    .map(k => k.trim())
-    .filter(Boolean);
+  const keywordsList = parseCleanKeywords(metadata.keywords, 50);
   const rating = (metadata.rating !== undefined && metadata.rating > 0) ? metadata.rating : 5;
   const ratingPercent = rating >= 5 ? 99 : rating === 4 ? 75 : rating === 3 ? 50 : rating === 2 ? 25 : 1;
 
@@ -165,7 +188,7 @@ export function createXmpPacket(
 <?xpacket end="w"?>`;
 }
 
-// Build standard Adobe Photoshop 3.0 APP13 8BIM IPTC-NAA Segment for JPEGs
+// Build standard Adobe Photoshop 3.0 APP13 8BIM IPTC-NAA Segment for JPEGs (Freepik, Adobe Stock, Shutterstock compliant)
 export function createIptcApp13Block(
   title: string,
   description: string,
@@ -187,19 +210,22 @@ export function createIptcApp13Block(
   // 1:90 Coded Character Set (UTF-8 escape sequence: ESC % G -> 0x1B, 0x25, 0x47)
   addTag(1, 90, new Uint8Array([0x1B, 0x25, 0x47]));
 
-  // 2:05 Object Name (Title - core stock title)
-  if (title) addTag(2, 5, enc.encode(title.substring(0, 64)));
+  // Freepik Title limit is 5-100 chars; keep clean word-boundary title <= 100 chars
+  const cleanTitle = trimAtWordBoundary(title, 100);
+
+  // 2:05 Object Name (Title - primary title field read by Freepik & Adobe Stock)
+  if (cleanTitle) addTag(2, 5, enc.encode(cleanTitle));
 
   // 2:105 Headline
-  if (title) addTag(2, 105, enc.encode(title.substring(0, 256)));
+  if (cleanTitle) addTag(2, 105, enc.encode(cleanTitle));
 
   // 2:120 Caption / Abstract (Description)
-  if (description) addTag(2, 120, enc.encode(description.substring(0, 2000)));
+  if (description) addTag(2, 120, enc.encode(trimAtWordBoundary(description, 1950)));
 
-  // 2:25 Keywords (Every keyword MUST be its own separate 2:25 tag for full stock platform compatibility)
-  const kwList = (keywords || '').split(',').map(k => k.trim()).filter(Boolean);
+  // 2:25 Keywords (Every keyword MUST be its own separate 2:25 tag, max 50 for Freepik/Adobe/Shutterstock)
+  const kwList = parseCleanKeywords(keywords, 50);
   for (const kw of kwList) {
-    addTag(2, 25, enc.encode(kw.substring(0, 64)));
+    addTag(2, 25, enc.encode(kw));
   }
 
   // 2:15 Category
@@ -970,28 +996,32 @@ export async function embedMetadataInEpsBlob(
           newPsBytes.set(psSlice.subarray(0, xmpStart), 0);
           newPsBytes.set(paddedBytes, xmpStart);
           newPsBytes.set(psSlice.subarray(xmpEnd), xmpStart + paddedBytes.length);
-          delta = 0; // ZERO offset shift, 100% preservation!
+          delta = 0; // ZERO offset shift, 100% preservation of PostScript /MetadataString length!
         } else {
-          // If metadata is longer than previous padding, expand cleanly
-          newPsBytes = new Uint8Array(psSlice.length - origPacketLen + baseXmlBytes.length);
-          newPsBytes.set(psSlice.subarray(0, xmpStart), 0);
-          newPsBytes.set(baseXmlBytes, xmpStart);
-          newPsBytes.set(psSlice.subarray(xmpEnd), xmpStart + baseXmlBytes.length);
-          delta = baseXmlBytes.length - origPacketLen;
-
-          // Check if %begin_xml_packet: is immediately preceding and update length
-          const lookback = Math.max(0, xmpStart - 200);
-          const headerBefore = new TextDecoder('latin1').decode(psSlice.subarray(lookback, xmpStart));
-          const numMatch = headerBefore.match(/(%begin_xml_packet:\s*)(\d+)/i);
-          if (numMatch && numMatch.index !== undefined) {
-            const oldNumStr = numMatch[2];
-            const newNumStr = String(baseXmlBytes.length);
-            const numDiff = newNumStr.length - oldNumStr.length;
-            if (numDiff === 0) {
-              const fullIdx = lookback + numMatch.index + numMatch[1].length;
-              newPsBytes.set(new TextEncoder().encode(newNumStr), fullIdx);
-            }
+          // Metadata is longer than existing XMP packet: cleanly update BOTH /MetadataString and %begin_xml_packet byte counts!
+          const lookback = Math.max(0, xmpStart - 1200);
+          const beforePrefix = psSlice.subarray(0, lookback);
+          let headerBefore = new TextDecoder('latin1').decode(psSlice.subarray(lookback, xmpStart));
+          const origDeclMatch = headerBefore.match(/%begin_xml_packet:\s*(\d+)/i) || headerBefore.match(/\/MetadataString\s+(\d+)\s+string\s+def/i);
+          const origDeclLen = origDeclMatch ? parseInt(origDeclMatch[1], 10) : origPacketLen;
+          const extraTrailingBytes = (origDeclLen >= origPacketLen && origDeclLen - origPacketLen <= 4) ? (origDeclLen - origPacketLen) : 0;
+          const newLenStr = String(baseXmlBytes.length + extraTrailingBytes);
+          headerBefore = headerBefore
+            .replace(/(%begin_xml_packet:\s*)\d+/i, `$1${newLenStr}`)
+            .replace(/(\/MetadataString\s+)\d+(\s+string\s+def)/i, `$1${newLenStr}$2`);
+          const updatedHeaderBytes = new Uint8Array(headerBefore.length);
+          for (let i = 0; i < headerBefore.length; i++) {
+            updatedHeaderBytes[i] = headerBefore.charCodeAt(i) & 0xff;
           }
+          const afterPacket = psSlice.subarray(xmpEnd);
+
+          newPsBytes = new Uint8Array(beforePrefix.length + updatedHeaderBytes.length + baseXmlBytes.length + afterPacket.length);
+          let off = 0;
+          newPsBytes.set(beforePrefix, off); off += beforePrefix.length;
+          newPsBytes.set(updatedHeaderBytes, off); off += updatedHeaderBytes.length;
+          newPsBytes.set(baseXmlBytes, off); off += baseXmlBytes.length;
+          newPsBytes.set(afterPacket, off);
+          delta = newPsBytes.length - psSlice.length;
         }
       } else {
         // Fallback: decode text and inject safely
