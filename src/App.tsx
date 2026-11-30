@@ -3444,17 +3444,21 @@ export default function App() {
         case 'master_all':
           // Comprehensive All Files Master CSV with all fields
           filenamePrefix = 'all_files_metadata';
-          data = targetFiles.map(f => ({
-            'Filename': f.filename,
-            'Original Filename': f.originalFilename || f.filename,
-            'Title': f.title || '',
-            'Description': f.description || '',
-            'Keywords': getCleanKeywordsList(f.keywords || '', 50),
-            'Category': f.category || 'Technology',
-            'Rating': f.rating || 5,
-            'File Type': (f.fileType || '').toUpperCase(),
-            'Status': f.status || 'pending'
-          }));
+          data = targetFiles.map(f => {
+            const cleanKws = getCleanKeywordsList(f.keywords || '', 50);
+            return {
+              'Filename': f.filename,
+              'Original Filename': f.originalFilename || f.filename,
+              'Title': f.title || '',
+              'Description': f.description || '',
+              'Tags': cleanKws,
+              'Keywords': cleanKws,
+              'Category': f.category || 'Technology',
+              'Rating': f.rating || 5,
+              'File Type': (f.fileType || '').toUpperCase(),
+              'Status': f.status || 'pending'
+            };
+          });
           break;
 
         case 'adobe':
@@ -3553,35 +3557,101 @@ export default function App() {
           break;
 
         case 'freepik': {
-          // Strict Freepik Contributor CSV template (no BOM, exact lowercase header: filename,title,keywords)
-          // Includes both current & original disk filenames so Freepik matches 100% whether renamed or not!
+          // Strict Freepik Contributor CSV template:
+          // - Exact lowercase headers: filename,title,tags,keywords (Freepik reads 'tags', with 'keywords' fallback)
+          // - Pure UTF-8 without BOM, LF (\n) line endings (prevents trailing \r on last header)
+          // - Title strictly 5-100 chars, Tags strictly 5-50 clean comma-separated terms
+          // - Includes current, disk & original filenames (plus companion .jpg stem for vectors) for 100% match
           const freepikRows: Record<string, string>[] = [];
           const seenFpNames = new Set<string>();
-          const trimFpTitle = (raw: string) => {
-            const clean = raw.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+          const trimFpTitle = (raw: string, fallbackName: string) => {
+            let clean = String(raw || '')
+              .replace(/[\r\n\t;]+/g, ' ')
+              .replace(/["`]+/g, '')
+              .replace(/\s+/g, ' ')
+              .trim();
+            if (clean.length < 5) {
+              clean = fallbackName.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+            }
+            if (clean.length < 5) clean = `${clean} stock asset`.trim();
             if (clean.length <= 100) return clean;
             const cut = clean.slice(0, 100);
             const sp = cut.lastIndexOf(' ');
             return (sp >= 50 ? cut.slice(0, sp) : cut).replace(/[,;:\-–—]+$/, '').trim();
           };
+
+          const sanitizeFreepikTags = (rawKeywords: string, fallbackTitle: string, isVec: boolean): string => {
+            const stopWords = new Set(['the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'over', 'your', 'about', 'universal', 'marketplace', 'commercial', 'concept']);
+            const seenLower = new Set<string>();
+            const tags: string[] = [];
+
+            const pushTag = (candidate: string) => {
+              const cleaned = candidate
+                .replace(/["'`#;:|/\\]+/g, ' ')
+                .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+              if (!cleaned || cleaned.length < 2 || cleaned.length > 50) return;
+              if (stopWords.has(cleaned)) return;
+              if (seenLower.has(cleaned)) return;
+              seenLower.add(cleaned);
+              tags.push(cleaned);
+            };
+
+            String(rawKeywords || '')
+              .split(/[,;\r\n|]+/)
+              .forEach(pushTag);
+
+            // Freepik requires between 5 and 50 keywords; supplement from title if fewer than 5
+            if (tags.length < 5) {
+              fallbackTitle.split(/\s+/).forEach(w => {
+                if (tags.length < 10) pushTag(w);
+              });
+            }
+            if (tags.length < 5) {
+              const defaults = isVec
+                ? ['vector', 'illustration', 'graphic', 'design', 'icon', 'isolated', 'symbol']
+                : ['photo', 'image', 'design', 'background', 'modern', 'creative', 'visual'];
+              for (const d of defaults) {
+                if (tags.length >= 5) break;
+                pushTag(d);
+              }
+            }
+
+            return tags.slice(0, 50).join(', ');
+          };
+
           for (const f of targetFiles) {
-            const fpTitle = trimFpTitle(f.title || f.filename.replace(/\.[^/.]+$/, ''));
-            const fpKeywords = getCleanKeywordsList(f.keywords || '', 50);
-            const namesToMatch = [
+            const fpTitle = trimFpTitle(f.title || '', f.filename || f.originalFilename || 'design');
+            const fpTags = sanitizeFreepikTags(f.keywords || '', fpTitle, isVector(f));
+            const rawNames = [
               f.filename,
               (f as any).currentDiskFilename,
               f.originalFilename,
               (f as any).initialDiskFilename
             ].filter((n): n is string => Boolean(n && String(n).trim()));
+
+            const namesToMatch: string[] = [...rawNames];
+            // For vector files (.eps/.ai/.svg), also include matching .jpg companion preview filename
+            for (const fn of rawNames) {
+              if (/\.(eps|ai|svg)$/i.test(fn.trim())) {
+                namesToMatch.push(fn.trim().replace(/\.(eps|ai|svg)$/i, '.jpg'));
+              }
+            }
+
             for (const fn of namesToMatch) {
-              const cleanFn = String(fn).trim();
+              const cleanFn = String(fn).replace(/["'\r\n]/g, '').trim();
+              if (!cleanFn) continue;
               const key = cleanFn.toLowerCase();
               if (seenFpNames.has(key)) continue;
               seenFpNames.add(key);
               freepikRows.push({
                 'filename': cleanFn,
                 'title': fpTitle,
-                'keywords': fpKeywords
+                'tags': fpTags,
+                'keywords': fpTags
               });
             }
           }
@@ -3762,16 +3832,35 @@ export default function App() {
 
           lines.push(`${safeFn},${desc},${kw},${safeCat},${ill},${mature},${ed}`);
         }
-        content = lines.join('\r\n');
+        content = lines.join('\n');
+      } else if (format === 'freepik') {
+        // Strict Freepik Contributor CSV serializer:
+        // - Header: filename,title,tags,keywords (exact lowercase, zero BOM, pure LF \n)
+        // - Filename unquoted unless comma/quote present; tags & keywords always RFC-4180 double-quoted
+        const fpLines: string[] = ['filename,title,tags,keywords'];
+        const csvQuoteIfNeeded = (val: string) =>
+          (val.includes(',') || val.includes('"') || val.includes('\n') || val.includes('\r'))
+            ? `"${val.replace(/"/g, '""')}"`
+            : val;
+
+        for (const item of data) {
+          const fn = String(item.filename || '').replace(/[\r\n]+/g, '').trim();
+          if (!fn) continue;
+          const title = String(item.title || '').replace(/[\r\n]+/g, ' ').trim();
+          const tags = String(item.tags || item.keywords || '').replace(/[\r\n]+/g, ' ').trim();
+          const quotedTags = `"${tags.replace(/"/g, '""')}"`;
+          fpLines.push(`${csvQuoteIfNeeded(fn)},${csvQuoteIfNeeded(title)},${quotedTags},${quotedTags}`);
+        }
+        content = fpLines.join('\n');
       } else {
-        // Papa.unparse with smart quoting for other platforms
+        // Papa.unparse with smart quoting for other platforms (LF newlines for clean web CSV parsing)
         content = Papa.unparse(data, {
           quotes: (val) => typeof val === 'string' && (val.includes(',') || val.includes('"') || val.includes('\n') || val.includes('\r')),
           quoteChar: '"',
           escapeChar: '"',
           delimiter: ",",
           header: true,
-          newline: "\r\n"
+          newline: "\n"
         });
       }
     }
