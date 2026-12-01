@@ -1054,113 +1054,317 @@ export async function renderSvgToDataUrl(file: File): Promise<string | undefined
 }
 
 /**
- * Robust TIFF-to-RGBA8 decoder that fixes UTIF.toRGBA8 bugs on Adobe Illustrator DOS-EPS TIFF previews:
- * - Grayscale + Alpha (intp 0/1 with SamplesPerPixel >= 2, which UTIF misreads as 1-byte/px causing 1px vertical zebra stripes & 2x stretch)
- * - PlanarConfiguration = 2 (separate R/G/B or Gray/Alpha planes)
- * - Sub-8-bit Palette images (1-bit, 2-bit, 4-bit indexed color)
- * - Transparent RGBA composited cleanly onto a white artboard background
+ * Comprehensive DOS-EPS TIFF decoder that fixes ALL UTIF.js bugs on Adobe Illustrator EPS previews:
+ * 1. Normalizes scalar t258 (BitsPerSample) before UTIF.decodeImage when SamplesPerPixel (t277) > 1
+ *    (prevents UTIF from allocating 1/spp buffer & cropping the bottom half of the preview)
+ * 2. Palette Color + Alpha (intp=3, spp>=2 — Adobe Illustrator's default "TIFF 8-bit Color Transparent"
+ *    preview which UTIF.toRGBA8 misreads as 1 byte/px causing 1px vertical stripes, 2x stretch & interlaced halves)
+ * 3. Grayscale + Alpha (intp=0/1, spp>=2 — chunky & planar)
+ * 4. RGB / RGBA (intp=2, spp=3/4/5 — chunky & planar, 8-bit & 16-bit)
+ * 5. CMYK / CMYK+Alpha (intp=5, spp=4/5 — chunky & planar)
+ * 6. PlanarConfiguration = 2 (separate strips per plane)
+ * 7. Sub-8-bit Palette & Grayscale (1-bit, 2-bit, 4-bit)
+ * All transparent pixels are composited cleanly onto a crisp white (#FFFFFF) artboard background.
  */
-function decodeTiffIfdToRgba(ifd: any): Uint8Array | null {
-  if (!ifd || !ifd.data || !ifd.width || !ifd.height) return null;
-  const w: number = ifd.width;
-  const h: number = ifd.height;
-  const area = w * h;
-  const data: Uint8Array = ifd.data;
-  const intp: number = ifd.t262 ? ifd.t262[0] : 2;
-  const bpsArr: number[] = Array.isArray(ifd.t258) ? ifd.t258 : [8];
-  const bps: number = bpsArr[0] || 8;
-  const spp: number = ifd.t277 ? ifd.t277[0] : (bpsArr.length || 1);
-  const planar: number = ifd.t284 ? ifd.t284[0] : 1;
+function decodeDosEpsTiffToRgba(tiffBuf: ArrayBuffer): { width: number; height: number; rgba: Uint8Array } | null {
+  const ifds = UTIF.decode(tiffBuf);
+  if (!ifds || ifds.length === 0) return null;
 
-  // 1. Grayscale + Alpha (WhiteIsZero = 0 or BlackIsZero = 1 with SamplesPerPixel >= 2)
-  if ((intp === 0 || intp === 1) && spp >= 2 && (bps === 8 || bps === 16)) {
+  const ifd: any = ifds.find((entry: any) => entry && entry.t256 && entry.t257) || ifds[0];
+  if (!ifd || !ifd.t256 || !ifd.t257) return null;
+
+  const w: number = ifd.t256[0];
+  const h: number = ifd.t257[0];
+  if (!w || !h || w <= 0 || h <= 0 || w * h > 40_000_000) return null;
+
+  const area = w * h;
+  const intp: number = ifd.t262 ? ifd.t262[0] : 2;
+  const rawBpsArr: number[] = Array.isArray(ifd.t258)
+    ? ifd.t258
+    : (typeof ifd.t258 === 'number' ? [ifd.t258] : [8]);
+  const bps: number = rawBpsArr[0] || 8;
+  const declaredSpp: number = ifd.t277
+    ? ifd.t277[0]
+    : Math.max(rawBpsArr.length, intp === 2 ? 3 : intp === 5 ? 4 : 1);
+  const planar: number = ifd.t284 ? ifd.t284[0] : 1;
+  const extraSampleType: number = ifd.t338 ? ifd.t338[0] : 0; // 1 = associated (premultiplied), 2 = unassociated
+
+  // Helper to composite a color channel with alpha onto crisp white (255)
+  const blendWhite = (c: number, alpha01: number): number => {
+    if (alpha01 >= 0.999) return c;
+    if (alpha01 <= 0.001) return 255;
+    if (extraSampleType === 1) {
+      // Associated / premultiplied alpha
+      return Math.min(255, Math.max(0, Math.round(c + 255 * (1 - alpha01))));
+    }
+    return Math.min(255, Math.max(0, Math.round(c * alpha01 + 255 * (1 - alpha01))));
+  };
+
+  // Decode planar (t284 === 2) TIFFs plane-by-plane so UTIF strip offsets don't corrupt plane stride
+  let planes: Uint8Array[] | null = null;
+  if (planar === 2 && declaredSpp > 1 && Array.isArray(ifd.t273) && ifd.t273.length >= declaredSpp) {
+    try {
+      const stripsPerPlane = Math.floor(ifd.t273.length / declaredSpp);
+      if (stripsPerPlane > 0) {
+        const decodedPlanes: Uint8Array[] = [];
+        const allCounts = Array.isArray(ifd.t279) ? ifd.t279 : null;
+        for (let p = 0; p < declaredSpp; p++) {
+          const planeIfd: any = {
+            ...ifd,
+            t258: [bps],
+            t277: [1],
+            t284: [1],
+            t273: ifd.t273.slice(p * stripsPerPlane, (p + 1) * stripsPerPlane),
+            ...(allCounts ? { t279: allCounts.slice(p * stripsPerPlane, (p + 1) * stripsPerPlane) } : {})
+          };
+          UTIF.decodeImage(tiffBuf, planeIfd);
+          if (!planeIfd.data) throw new Error('Plane decode empty');
+          decodedPlanes.push(planeIfd.data);
+        }
+        planes = decodedPlanes;
+      }
+    } catch {
+      planes = null;
+    }
+  }
+
+  let data: Uint8Array;
+  if (!planes) {
+    // Fix UTIF.decodeImage Bug #1: when t258 is scalar [8] but t277 is [2]/[3]/[4], expand t258 so UTIF allocates full buffer
+    if (declaredSpp > 1 && rawBpsArr.length < declaredSpp) {
+      ifd.t258 = new Array(declaredSpp).fill(bps);
+    }
+    UTIF.decodeImage(tiffBuf, ifd);
+    if (!ifd.data) return null;
+    data = ifd.data;
+  } else {
+    data = planes[0];
+  }
+
+  const step = bps === 16 ? 2 : 1;
+  // Cross-check actual bytes-per-pixel when chunky (catches TIFFs where t277 was omitted or under-reported)
+  let spp = declaredSpp;
+  if (!planes && (bps === 8 || bps === 16) && area > 0) {
+    const expectedOne = area * step;
+    if (data.length >= expectedOne * 2 && data.length % expectedOne === 0) {
+      const inferred = Math.round(data.length / expectedOne);
+      if (inferred >= 2 && inferred <= 5 && inferred > spp) {
+        spp = inferred;
+      }
+    }
+  }
+
+  // Helper to read Palette ColorMap entry (handles both 16-bit 0..65535 and 8-bit 0..255 LUTs)
+  const buildPaletteLookup = (map: any, colorCount: number) => {
+    let maxVal = 0;
+    const checkLen = Math.min(map.length, colorCount * 3);
+    for (let i = 0; i < checkLen; i++) {
+      if (map[i] > maxVal) maxVal = map[i];
+    }
+    const shift8 = maxVal > 255;
+    return (idx: number): [number, number, number] => {
+      const safeIdx = Math.min(colorCount - 1, Math.max(0, idx));
+      const rRaw = map[safeIdx] || 0;
+      const gRaw = map[colorCount + safeIdx] || 0;
+      const bRaw = map[colorCount * 2 + safeIdx] || 0;
+      return shift8 ? [rRaw >> 8, gRaw >> 8, bRaw >> 8] : [rRaw, gRaw, bRaw];
+    };
+  };
+
+  // 1. Palette Color (intp === 3) — Including Adobe Illustrator 8-bit Palette + Alpha (spp >= 2)!
+  if (intp === 3 && ifd.t320) {
+    const colorCount = 1 << Math.min(8, bps);
+    const getColor = buildPaletteLookup(ifd.t320, colorCount);
     const out = new Uint8Array(area * 4);
-    const step = bps === 16 ? 2 : 1;
-    if (planar === 2 && data.length >= area * 2 * step) {
-      const planeSize = area * step;
+
+    if (bps === 8 && (planes || spp >= 2)) {
+      if (planes && planes.length >= 2) {
+        const idxPlane = planes[0];
+        const alphaPlane = planes[1];
+        for (let i = 0; i < area; i++) {
+          const [r, g, b] = getColor(idxPlane[i] || 0);
+          const a = (alphaPlane[i] ?? 255) / 255;
+          const qi = i << 2;
+          out[qi] = blendWhite(r, a);
+          out[qi + 1] = blendWhite(g, a);
+          out[qi + 2] = blendWhite(b, a);
+          out[qi + 3] = 255;
+        }
+        return { width: w, height: h, rgba: out };
+      } else if (data.length >= area * spp) {
+        for (let i = 0; i < area; i++) {
+          const si = i * spp;
+          const [r, g, b] = getColor(data[si] || 0);
+          const a = (data[si + 1] ?? 255) / 255;
+          const qi = i << 2;
+          out[qi] = blendWhite(r, a);
+          out[qi + 1] = blendWhite(g, a);
+          out[qi + 2] = blendWhite(b, a);
+          out[qi + 3] = 255;
+        }
+        return { width: w, height: h, rgba: out };
+      }
+    }
+
+    if (bps === 8 && data.length >= area) {
       for (let i = 0; i < area; i++) {
-        let g = data[i * step];
-        const a = data[planeSize + i * step] / 255;
+        const [r, g, b] = getColor(data[i] || 0);
+        const qi = i << 2;
+        out[qi] = r;
+        out[qi + 1] = g;
+        out[qi + 2] = b;
+        out[qi + 3] = 255;
+      }
+      return { width: w, height: h, rgba: out };
+    }
+
+    if (bps === 1 || bps === 2 || bps === 4) {
+      const bpl = Math.ceil((w * bps) / 8);
+      const mask = (1 << bps) - 1;
+      for (let y = 0; y < h; y++) {
+        const rowOff = y * bpl;
+        const io = y * w;
+        for (let x = 0; x < w; x++) {
+          const bitPos = x * bps;
+          const byteVal = data[rowOff + (bitPos >> 3)] || 0;
+          const shift = 8 - bps - (bitPos & 7);
+          const idx = (byteVal >> shift) & mask;
+          const [r, g, b] = getColor(idx);
+          const qi = (io + x) << 2;
+          out[qi] = r;
+          out[qi + 1] = g;
+          out[qi + 2] = b;
+          out[qi + 3] = 255;
+        }
+      }
+      return { width: w, height: h, rgba: out };
+    }
+  }
+
+  // 2. Grayscale / Grayscale + Alpha (intp === 0 WhiteIsZero or intp === 1 BlackIsZero)
+  if ((intp === 0 || intp === 1) && (bps === 8 || bps === 16) && (planes || spp >= 2)) {
+    const out = new Uint8Array(area * 4);
+    const readSample = (buf: Uint8Array, idx: number) =>
+      bps === 16 ? (ifd.isLE ? buf[idx + 1] : buf[idx]) : buf[idx];
+
+    if (planes && planes.length >= 2) {
+      for (let i = 0; i < area; i++) {
+        let g = readSample(planes[0], i * step) || 0;
+        const a = (readSample(planes[1], i * step) ?? 255) / 255;
         if (intp === 0) g = 255 - g;
-        const c = Math.round(g * a + 255 * (1 - a));
+        const c = blendWhite(g, a);
         const qi = i << 2;
         out[qi] = out[qi + 1] = out[qi + 2] = c;
         out[qi + 3] = 255;
       }
-      return out;
+      return { width: w, height: h, rgba: out };
     } else if (data.length >= area * spp * step) {
       const stride = spp * step;
       for (let i = 0; i < area; i++) {
         const si = i * stride;
-        let g = data[si];
-        const a = data[si + step] / 255;
+        let g = readSample(data, si) || 0;
+        const a = (readSample(data, si + step) ?? 255) / 255;
         if (intp === 0) g = 255 - g;
-        const c = Math.round(g * a + 255 * (1 - a));
+        const c = blendWhite(g, a);
         const qi = i << 2;
         out[qi] = out[qi + 1] = out[qi + 2] = c;
         out[qi + 3] = 255;
       }
-      return out;
+      return { width: w, height: h, rgba: out };
     }
   }
 
-  // 2. Planar RGB / RGBA (PlanarConfiguration = 2, Photometric = 2)
-  if (intp === 2 && planar === 2 && bps === 8 && spp >= 3 && data.length >= area * 3) {
+  // 3. RGB / RGBA (intp === 2 — Chunky & Planar, 8-bit & 16-bit, handles scalar t258 & spp=3/4/5)
+  if (intp === 2 && (bps === 8 || bps === 16)) {
     const out = new Uint8Array(area * 4);
-    const hasAlpha = spp >= 4 && data.length >= area * 4;
-    for (let i = 0; i < area; i++) {
-      const r = data[i];
-      const g = data[area + i];
-      const b = data[area * 2 + i];
-      const a = hasAlpha ? data[area * 3 + i] / 255 : 1;
-      const qi = i << 2;
-      out[qi] = Math.round(r * a + 255 * (1 - a));
-      out[qi + 1] = Math.round(g * a + 255 * (1 - a));
-      out[qi + 2] = Math.round(b * a + 255 * (1 - a));
-      out[qi + 3] = 255;
-    }
-    return out;
-  }
+    const readSample = (buf: Uint8Array, idx: number) =>
+      bps === 16 ? (ifd.isLE ? buf[idx + 1] : buf[idx]) : buf[idx];
 
-  // 3. Sub-8-bit Palette (Photometric = 3, bps = 1, 2, or 4)
-  if (intp === 3 && (bps === 1 || bps === 2 || bps === 4) && ifd.t320) {
-    const map = ifd.t320;
-    const colors = 1 << bps;
-    const bpl = Math.ceil((w * bps) / 8);
-    const out = new Uint8Array(area * 4);
-    const mask = (1 << bps) - 1;
-    for (let y = 0; y < h; y++) {
-      const rowOff = y * bpl;
-      const io = y * w;
-      for (let x = 0; x < w; x++) {
-        const bitPos = x * bps;
-        const byteVal = data[rowOff + (bitPos >> 3)] || 0;
-        const shift = 8 - bps - (bitPos & 7);
-        const idx = (byteVal >> shift) & mask;
-        const qi = (io + x) << 2;
-        out[qi] = (map[idx] || 0) >> 8;
-        out[qi + 1] = (map[colors + idx] || 0) >> 8;
-        out[qi + 2] = (map[colors * 2 + idx] || 0) >> 8;
+    if (planes && planes.length >= 3) {
+      const hasAlpha = planes.length >= 4;
+      for (let i = 0; i < area; i++) {
+        const off = i * step;
+        const r = readSample(planes[0], off) || 0;
+        const g = readSample(planes[1], off) || 0;
+        const b = readSample(planes[2], off) || 0;
+        const a = hasAlpha ? (readSample(planes[3], off) ?? 255) / 255 : 1;
+        const qi = i << 2;
+        out[qi] = blendWhite(r, a);
+        out[qi + 1] = blendWhite(g, a);
+        out[qi + 2] = blendWhite(b, a);
         out[qi + 3] = 255;
       }
+      return { width: w, height: h, rgba: out };
+    } else if (spp >= 3 && data.length >= area * spp * step) {
+      const stride = spp * step;
+      const hasAlpha = spp >= 4;
+      for (let i = 0; i < area; i++) {
+        const si = i * stride;
+        const r = readSample(data, si) || 0;
+        const g = readSample(data, si + step) || 0;
+        const b = readSample(data, si + step * 2) || 0;
+        const a = hasAlpha ? (readSample(data, si + step * 3) ?? 255) / 255 : 1;
+        const qi = i << 2;
+        out[qi] = blendWhite(r, a);
+        out[qi + 1] = blendWhite(g, a);
+        out[qi + 2] = blendWhite(b, a);
+        out[qi + 3] = 255;
+      }
+      return { width: w, height: h, rgba: out };
     }
-    return out;
   }
 
-  // 4. Standard UTIF.toRGBA8 + composite any alpha pixels onto crisp white background
+  // 4. CMYK / CMYK+Alpha (intp === 5 — Chunky & Planar)
+  if (intp === 5 && bps === 8) {
+    const out = new Uint8Array(area * 4);
+    if (planes && planes.length >= 4) {
+      const hasAlpha = planes.length >= 5;
+      for (let i = 0; i < area; i++) {
+        const C = 255 - (planes[0][i] || 0);
+        const M = 255 - (planes[1][i] || 0);
+        const Y = 255 - (planes[2][i] || 0);
+        const K = (255 - (planes[3][i] || 0)) / 255;
+        const a = hasAlpha ? (planes[4][i] ?? 255) / 255 : 1;
+        const qi = i << 2;
+        out[qi] = blendWhite(Math.round(C * K), a);
+        out[qi + 1] = blendWhite(Math.round(M * K), a);
+        out[qi + 2] = blendWhite(Math.round(Y * K), a);
+        out[qi + 3] = 255;
+      }
+      return { width: w, height: h, rgba: out };
+    } else if (spp >= 4 && data.length >= area * spp) {
+      const hasAlpha = spp >= 5;
+      for (let i = 0; i < area; i++) {
+        const si = i * spp;
+        const C = 255 - (data[si] || 0);
+        const M = 255 - (data[si + 1] || 0);
+        const Y = 255 - (data[si + 2] || 0);
+        const K = (255 - (data[si + 3] || 0)) / 255;
+        const a = hasAlpha ? (data[si + 4] ?? 255) / 255 : 1;
+        const qi = i << 2;
+        out[qi] = blendWhite(Math.round(C * K), a);
+        out[qi + 1] = blendWhite(Math.round(M * K), a);
+        out[qi + 2] = blendWhite(Math.round(Y * K), a);
+        out[qi + 3] = 255;
+      }
+      return { width: w, height: h, rgba: out };
+    }
+  }
+
+  // 5. Fallback to UTIF.toRGBA8 + composite any alpha pixels onto crisp white background
   const rgba = UTIF.toRGBA8(ifd);
   if (!rgba) return null;
   for (let i = 0; i < rgba.length; i += 4) {
     const a = rgba[i + 3];
     if (a < 255) {
       const alpha = a / 255;
-      rgba[i] = Math.round(rgba[i] * alpha + 255 * (1 - alpha));
-      rgba[i + 1] = Math.round(rgba[i + 1] * alpha + 255 * (1 - alpha));
-      rgba[i + 2] = Math.round(rgba[i + 2] * alpha + 255 * (1 - alpha));
+      rgba[i] = blendWhite(rgba[i], alpha);
+      rgba[i + 1] = blendWhite(rgba[i + 1], alpha);
+      rgba[i + 2] = blendWhite(rgba[i + 2], alpha);
       rgba[i + 3] = 255;
     }
   }
-  return rgba;
+  return { width: w, height: h, rgba };
 }
 
 export async function extractEpsThumbnail(file: File, forAi: boolean = false, forceRefresh: boolean = false): Promise<string | undefined> {
@@ -1246,7 +1450,7 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false, fo
       console.warn("Binary JPEG scan attempt:", binErr);
     }
 
-    // 4. Safe DOS EPS Header TIFF Preview (with Grayscale+Alpha / Planar / Palette decoder & Glitch Detection)
+    // 4. Comprehensive DOS EPS Header TIFF Preview (Supports Palette+Alpha, Grayscale+Alpha, RGB/RGBA, CMYK, Planar & Sub-8-bit)
     if (file.size >= 30) {
       try {
         const headerBuf = await file.slice(0, 30).arrayBuffer();
@@ -1259,28 +1463,21 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false, fo
 
           if (tiffOffset > 0 && tiffLength > 0 && tiffOffset + tiffLength <= file.size + 1000) {
             const tiffBuf = await file.slice(tiffOffset, tiffOffset + tiffLength).arrayBuffer();
-            const ifds = UTIF.decode(tiffBuf);
-            if (ifds && ifds.length > 0) {
-              const ifd: any = ifds[0];
-              UTIF.decodeImage(tiffBuf, ifd);
-              const width = ifd.width;
-              const height = ifd.height;
-              const rgba = decodeTiffIfdToRgba(ifd);
-              if (width > 0 && height > 0 && rgba) {
-                if (!isBarcodeOrCorrupted(rgba, width, height)) {
-                  const canvas = document.createElement('canvas');
-                  canvas.width = width;
-                  canvas.height = height;
-                  const ctx = canvas.getContext('2d');
-                  if (ctx) {
-                    ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(0, 0, width, height);
-                    const imgData = new ImageData(new Uint8ClampedArray(rgba), width, height);
-                    ctx.putImageData(imgData, 0, 0);
-                    const tiffData = canvas.toDataURL('image/jpeg', 0.92);
-                    epsThumbnailCache.set(cacheKey, tiffData);
-                    return tiffData;
-                  }
+            const decoded = decodeDosEpsTiffToRgba(tiffBuf);
+            if (decoded && decoded.width > 0 && decoded.height > 0 && decoded.rgba) {
+              if (!isBarcodeOrCorrupted(decoded.rgba, decoded.width, decoded.height)) {
+                const canvas = document.createElement('canvas');
+                canvas.width = decoded.width;
+                canvas.height = decoded.height;
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                  ctx.fillStyle = '#ffffff';
+                  ctx.fillRect(0, 0, decoded.width, decoded.height);
+                  const imgData = new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.width, decoded.height);
+                  ctx.putImageData(imgData, 0, 0);
+                  const tiffData = canvas.toDataURL('image/jpeg', 0.92);
+                  epsThumbnailCache.set(cacheKey, tiffData);
+                  return tiffData;
                 }
               }
             }

@@ -175,6 +175,8 @@ async function startServer() {
             "-dSAFER",
             "-dBATCH",
             "-dNOPAUSE",
+            "-dQUIET",
+            "-dNOPLATFONTS",
             "-sDEVICE=jpeg",
             `-dJPEGQ=${quality}`,
             `-r${calcDpi}`,
@@ -184,17 +186,19 @@ async function startServer() {
             "-dGraphicsAlphaBits=4",
             `-sOutputFile=${tempRawJpgPath}`,
             tempEpsPath
-          ], { timeout: 18000 });
-          if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
-            rendered = true;
-          }
+          ], { timeout: 24000 });
         } catch {}
+        if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
+          rendered = true;
+        }
       } else {
         try {
           await execFileAsync("gs", [
             "-dSAFER",
             "-dBATCH",
             "-dNOPAUSE",
+            "-dQUIET",
+            "-dNOPLATFONTS",
             "-dEPSCrop",
             "-sDEVICE=jpeg",
             `-dJPEGQ=${quality}`,
@@ -204,10 +208,10 @@ async function startServer() {
             `-sOutputFile=${tempRawJpgPath}`,
             tempEpsPath
           ], { timeout: 24000 });
-          if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
-            rendered = true;
-          }
         } catch {}
+        if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
+          rendered = true;
+        }
 
         if (!rendered) {
           try {
@@ -215,6 +219,8 @@ async function startServer() {
               "-dSAFER",
               "-dBATCH",
               "-dNOPAUSE",
+              "-dQUIET",
+              "-dNOPLATFONTS",
               "-sDEVICE=jpeg",
               `-dJPEGQ=${quality}`,
               `-dDEVICEWIDTHPOINTS=${targetDim}`,
@@ -225,10 +231,10 @@ async function startServer() {
               `-sOutputFile=${tempRawJpgPath}`,
               tempEpsPath
             ], { timeout: 24000 });
-            if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
-              rendered = true;
-            }
           } catch {}
+          if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
+            rendered = true;
+          }
         }
 
         if (!rendered) {
