@@ -626,34 +626,73 @@ async function startServer() {
     }
   });
 
-  // API Proxy for Groq and Mistral to avoid CORS issues
+  const ALLOWED_AI_PROXY_URLS = new Set<string>([
+    "https://api.groq.com/openai/v1/chat/completions",
+    "https://api.mistral.ai/v1/chat/completions",
+    "https://api.z.ai/api/paas/v4/chat/completions",
+    "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+  ]);
+
+  // Hardened API Proxy for Groq, Mistral, and Z.AI (strict allowlist prevents SSRF)
   app.post("/api/ai-proxy", async (req, res) => {
-    const { url, apiKey, body } = req.body;
-    
-    if (!url || !apiKey || !body) {
-      return res.status(400).json({ error: { message: "Missing required parameters" } });
+    const { url, apiKey, body } = req.body || {};
+
+    if (
+      typeof url !== "string" ||
+      typeof apiKey !== "string" ||
+      !apiKey.trim() ||
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body)
+    ) {
+      return res.status(400).json({ error: { message: "Missing or invalid proxy parameters" } });
     }
 
+    const normalizedUrl = url.trim();
+    if (!ALLOWED_AI_PROXY_URLS.has(normalizedUrl)) {
+      return res.status(400).json({ error: { message: "Target AI provider endpoint is not allowed" } });
+    }
+
+    const cleanKey = apiKey.trim().replace(/^["']|["']$/g, "");
+    if (cleanKey.length < 8 || /[\r\n]/.test(cleanKey)) {
+      return res.status(400).json({ error: { message: "Invalid API key format" } });
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+
     try {
-      const response = await fetch(url, {
+      const response = await fetch(normalizedUrl, {
         method: "POST",
+        signal: controller.signal,
         headers: {
-          "Authorization": `Bearer ${apiKey}`,
+          "Authorization": `Bearer ${cleanKey}`,
           "Content-Type": "application/json"
         },
         body: JSON.stringify(body)
       });
 
-      const data = await response.json();
-      
+      const rawText = await response.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { error: { message: rawText.slice(0, 300) || `Upstream error (${response.status})` } };
+      }
+
       if (!response.ok) {
         return res.status(response.status).json(data);
       }
 
-      res.json(data);
+      return res.json(data);
     } catch (error: any) {
-      console.error("Proxy Error:", error);
-      res.status(500).json({ error: { message: error.message || "Internal Server Error" } });
+      const isTimeout = error?.name === "AbortError";
+      console.error("AI Proxy Error:", isTimeout ? "Upstream request timed out" : (error?.message || "Unknown error"));
+      return res.status(isTimeout ? 504 : 500).json({
+        error: { message: isTimeout ? "AI provider request timed out" : (error?.message || "Internal Server Error") }
+      });
+    } finally {
+      clearTimeout(timeout);
     }
   });
 
@@ -1055,6 +1094,59 @@ function generateSmartFallbackMetadata(
           message: "✓ Connected to Google Gemini! Key is registered and active in the 5-key failover pool." 
         });
 
+      } else if (provider === 'zai') {
+        if (!cleanKey.includes('.') || cleanKey.length < 20) {
+          return res.json({
+            success: false,
+            message: "Invalid Z.AI key format. Copy the full {API Key ID}.{secret} key from z.ai."
+          });
+        }
+        try {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 8000);
+          const fetchRes = await fetch("https://api.z.ai/api/paas/v4/chat/completions", {
+            method: "POST",
+            signal: controller.signal,
+            headers: {
+              "Authorization": `Bearer ${cleanKey}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              model: "glm-4.5-flash",
+              messages: [{ role: "user", content: "ok" }],
+              max_tokens: 4
+            })
+          });
+          clearTimeout(timeout);
+
+          if (fetchRes.ok) {
+            return res.json({
+              success: true,
+              message: "✓ Connected to Z.AI (GLM Free Vision)! Key verified and active in 5-key pool."
+            });
+          }
+          if (fetchRes.status === 401 || fetchRes.status === 403) {
+            return res.json({
+              success: false,
+              message: "Z.AI rejected this API key (401). Please check that you pasted the full {API Key ID}.{secret}."
+            });
+          }
+          if (fetchRes.status === 429) {
+            return res.json({
+              success: true,
+              message: "✓ Connected to Z.AI (GLM Free)! Key is valid (currently rate-limited) and active in 5-key pool."
+            });
+          }
+          return res.json({
+            success: true,
+            message: "✓ Z.AI key registered in 5-key failover pool (glm-4.6v-flash / glm-4.5-flash)."
+          });
+        } catch {
+          return res.json({
+            success: true,
+            message: "✓ Z.AI key registered in 5-key failover pool (glm-4.6v-flash / glm-4.5-flash)."
+          });
+        }
       } else if (provider === 'groq' || provider === 'mistral') {
         const isGroq = provider === 'groq';
         if (isGroq && cleanKey.startsWith('gsk_') && cleanKey.length >= 25) {

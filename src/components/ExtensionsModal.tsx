@@ -49,7 +49,7 @@ interface ExtensionsModalProps {
   workspaceFiles: StockMetadata[];
   fileObjects?: Record<string, File>;
   apiConfig: ApiConfig;
-  activeKey?: { provider: 'gemini' | 'groq' | 'mistral'; index: number };
+  activeKey?: { provider: keyof ApiConfig; index: number };
   activeModel?: string;
   showNotification: (message: string, type: 'success' | 'error' | 'info') => void;
   initialTab?: 'hub' | 'image-to-prompt' | 'prompt-expander' | 'palette-scout' | 'upscaler-advisor';

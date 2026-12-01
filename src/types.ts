@@ -29,6 +29,7 @@ export interface ApiConfig {
   gemini: string[];
   groq: string[];
   mistral: string[];
+  zai: string[];
 }
 
 export type ApiConnectionStatus = 'idle' | 'testing' | 'connected' | 'failed';

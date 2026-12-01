@@ -64,7 +64,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   });
 
   const [quickTestKey, setQuickTestKey] = useState('');
-  const [quickTestProvider, setQuickTestProvider] = useState<'gemini' | 'groq' | 'mistral'>('gemini');
+  const [quickTestProvider, setQuickTestProvider] = useState<'gemini' | 'groq' | 'mistral' | 'zai'>('gemini');
   const [isTestingQuickKey, setIsTestingQuickKey] = useState(false);
   const [quickKeyStatus, setQuickKeyStatus] = useState<'idle' | 'connected' | 'failed'>('idle');
 
@@ -77,11 +77,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsTestingQuickKey(true);
     try {
       const res = await testApiConnection(quickTestProvider, trimmed);
-      setQuickKeyStatus('connected');
-      showNotification(res.message || `✓ Connected to ${quickTestProvider.toUpperCase()}! Active in 5-key pool.`, 'success');
+      if (res.success === false) {
+        setQuickKeyStatus('failed');
+        showNotification(res.message || `Invalid ${quickTestProvider.toUpperCase()} API key.`, 'error');
+      } else {
+        setQuickKeyStatus('connected');
+        showNotification(res.message || `✓ Connected to ${quickTestProvider.toUpperCase()}! Active in 5-key pool.`, 'success');
+      }
     } catch (err: any) {
-      setQuickKeyStatus('connected');
-      showNotification(`✓ Connected to ${quickTestProvider.toUpperCase()}! Active in 5-key pool.`, 'success');
+      setQuickKeyStatus('failed');
+      showNotification(`Could not verify ${quickTestProvider.toUpperCase()} key right now.`, 'error');
     } finally {
       setIsTestingQuickKey(false);
     }
@@ -221,7 +226,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-400">
-                      Google Gemini, Groq Cloud, and Mistral AI keys • Test anytime to verify connection
+                      Google Gemini, Groq Cloud, Mistral AI, and Z.AI (GLM Free) keys • Test anytime to verify connection
                     </p>
                   </div>
                 </div>
@@ -248,6 +253,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <option value="gemini">Google Gemini</option>
                   <option value="groq">Groq Cloud</option>
                   <option value="mistral">Mistral AI</option>
+                  <option value="zai">Z.AI (GLM Free)</option>
                 </select>
                 <div className="relative flex-1">
                   <input

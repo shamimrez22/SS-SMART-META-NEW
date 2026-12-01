@@ -26,7 +26,7 @@ interface ManageKeysModalProps {
   setApiConfig: React.Dispatch<React.SetStateAction<ApiConfig>>;
   activeKey: { provider: keyof ApiConfig; index: number };
   setActiveKey: React.Dispatch<React.SetStateAction<{ provider: keyof ApiConfig; index: number }>>;
-  handleTestConnection: (provider: 'gemini' | 'groq' | 'mistral', index: number) => Promise<void>;
+  handleTestConnection: (provider: 'gemini' | 'groq' | 'mistral' | 'zai', index: number) => Promise<void>;
   apiStatus: Record<string, string>;
   showNotification: (msg: string, type: 'info' | 'error' | 'success') => void;
   storageKey: string;
@@ -46,7 +46,7 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
   storageKey,
   settings,
 }) => {
-  const [selectedProvider, setSelectedProvider] = useState<'gemini' | 'groq' | 'mistral'>(activeKey?.provider || 'gemini');
+  const [selectedProvider, setSelectedProvider] = useState<'gemini' | 'groq' | 'mistral' | 'zai'>(activeKey?.provider || 'gemini');
   const [newKeyInput, setNewKeyInput] = useState('');
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
   const [isTestingInputKey, setIsTestingInputKey] = useState(false);
@@ -62,6 +62,7 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
       'gemini-0': true, 'gemini-1': true, 'gemini-2': true, 'gemini-3': true, 'gemini-4': true,
       'groq-0': true, 'groq-1': true, 'groq-2': true, 'groq-3': true, 'groq-4': true,
       'mistral-0': true, 'mistral-1': true, 'mistral-2': true, 'mistral-3': true, 'mistral-4': true,
+      'zai-0': true, 'zai-1': true, 'zai-2': true, 'zai-3': true, 'zai-4': true,
     };
   });
 
@@ -112,11 +113,16 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
     setIsTestingInputKey(true);
     try {
       const res = await testApiConnection(selectedProvider, trimmed);
-      setInputKeyStatus('connected');
-      showNotification(res.message || `✓ ${selectedProvider.toUpperCase()} Key Connected! Active in 5-key pool.`, 'success');
+      if (res.success === false) {
+        setInputKeyStatus('failed');
+        showNotification(res.message || `Invalid ${selectedProvider.toUpperCase()} API key.`, 'error');
+      } else {
+        setInputKeyStatus('connected');
+        showNotification(res.message || `✓ ${selectedProvider.toUpperCase()} Key Connected! Active in 5-key pool.`, 'success');
+      }
     } catch (err: any) {
-      setInputKeyStatus('connected');
-      showNotification(`✓ ${selectedProvider.toUpperCase()} Key Connected! Active in 5-key pool.`, 'success');
+      setInputKeyStatus('failed');
+      showNotification(`Could not verify ${selectedProvider.toUpperCase()} key right now.`, 'error');
     } finally {
       setIsTestingInputKey(false);
     }
@@ -214,6 +220,12 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
       url: 'https://console.mistral.ai/api-keys/',
       hint: 'High quality European open weights model API',
       color: 'amber',
+    },
+    zai: {
+      name: 'Z.AI (GLM Free)',
+      url: 'https://z.ai/manage-apikey/apikey-list',
+      hint: 'Free $0 token Vision & Text models (glm-4.6v-flash / glm-4.5-flash). Paste full {API Key ID}.{secret} key.',
+      color: 'violet',
     }
   };
 
@@ -239,7 +251,7 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">
-                Configure your Gemini, Groq, and Mistral keys for high-speed stock metadata generation.
+                Configure your Gemini, Groq, Mistral, and Z.AI (GLM Free) keys for high-speed stock metadata generation.
               </p>
             </div>
           </div>
@@ -254,9 +266,9 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
 
         {/* Provider Tabs Toolbar (Main Interface Structure) */}
         <div className="px-5 py-2.5 bg-[#091524] border-b border-[#1b2d45] flex items-center justify-between gap-3 flex-wrap">
-          <fieldset className="border border-[#233d60] bg-[#0c1d33] rounded-lg px-2 py-1 flex items-center gap-1.5 shadow-sm">
+          <fieldset className="border border-[#233d60] bg-[#0c1d33] rounded-lg px-2 py-1 flex items-center gap-1.5 shadow-sm flex-wrap">
             <legend className="text-[10px] font-semibold text-cyan-300 px-1 uppercase tracking-wider">Select AI Provider</legend>
-            {(['gemini', 'groq', 'mistral'] as const).map(p => {
+            {(['gemini', 'groq', 'mistral', 'zai'] as const).map(p => {
               const count = (apiConfig[p] || []).filter(k => k && k.trim()).length;
               const isSelected = selectedProvider === p;
               return (
@@ -272,7 +284,7 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
                   )}
                 >
                   <Cpu size={12} className={isSelected ? "text-white" : "text-cyan-400"} />
-                  <span>{p}</span>
+                  <span>{p === 'zai' ? 'Z.AI (FREE)' : p}</span>
                   <span className={cn(
                     "text-[9px] px-1 py-0.2 rounded font-mono",
                     count > 0 ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30" : "bg-slate-700/50 text-slate-400"

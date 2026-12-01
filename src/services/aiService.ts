@@ -1,16 +1,21 @@
 import UTIF from "utif";
 import { sanitizeStockTitle, sanitizeStockKeywords } from "./marketplaceSanitizer";
 
-export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral', apiKey: string): Promise<{ success: boolean; message?: string }> {
+const ZAI_KEY_REGEX = /^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i;
+let zaiKeyCursor = 0;
+
+export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral' | 'zai', apiKey: string): Promise<{ success: boolean; message?: string }> {
   try {
     const cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
 
-    // Auto-detect provider if key prefix reveals provider
+    // Auto-detect provider if key prefix/format reveals provider
     let targetProvider = provider;
     if (cleanKey.startsWith('gsk_')) {
       targetProvider = 'groq';
     } else if (cleanKey.startsWith('AIza')) {
       targetProvider = 'gemini';
+    } else if (ZAI_KEY_REGEX.test(cleanKey)) {
+      targetProvider = 'zai';
     }
 
     const response = await fetch("/api/test-key", {
@@ -19,6 +24,9 @@ export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral',
       body: JSON.stringify({ provider: targetProvider, apiKey: cleanKey })
     });
     const data = await response.json().catch(() => ({}));
+    if (response.ok && data.success === false) {
+      return { success: false, message: data.message || `Invalid ${targetProvider.toUpperCase()} API key.` };
+    }
     if (response.ok && data.success) {
       return { success: true, message: data.message || `✓ Connected to ${targetProvider.toUpperCase()} successfully!` };
     }
@@ -750,31 +758,54 @@ export async function generateMetadata(
     }
   }
   let mistralKey = allMistralKeys[0] || '';
+
+  const allZaiKeys: string[] = [];
+  if (typeof apiConfig?.zai === 'string' && apiConfig.zai.trim()) {
+    allZaiKeys.push(apiConfig.zai.trim());
+  } else if (Array.isArray(apiConfig?.zai)) {
+    for (const k of apiConfig.zai) {
+      if (typeof k === 'string' && k.trim()) allZaiKeys.push(k.trim());
+    }
+  }
+  let zaiKey = allZaiKeys[0] || '';
   
-  // Auto-detect provider if key prefix reveals provider
+  // Auto-detect provider if key prefix/format reveals provider
   if (geminiKey.startsWith('gsk_') && !groqKey) {
     groqKey = geminiKey;
+    geminiKey = '';
+  } else if (ZAI_KEY_REGEX.test(geminiKey) && !zaiKey) {
+    zaiKey = geminiKey;
+    allZaiKeys.push(geminiKey);
     geminiKey = '';
   }
   if (groqKey.startsWith('AIza') && !geminiKey) {
     geminiKey = groqKey;
     groqKey = '';
+  } else if (ZAI_KEY_REGEX.test(groqKey) && !zaiKey) {
+    zaiKey = groqKey;
+    allZaiKeys.push(groqKey);
+    groqKey = '';
   }
   if (mistralKey.startsWith('AIza') && !geminiKey) {
     geminiKey = mistralKey;
+    mistralKey = '';
+  } else if (ZAI_KEY_REGEX.test(mistralKey) && !zaiKey) {
+    zaiKey = mistralKey;
+    allZaiKeys.push(mistralKey);
     mistralKey = '';
   }
 
   const providers = [
     { name: 'gemini', key: geminiKey },
     { name: 'groq', key: groqKey },
-    { name: 'mistral', key: mistralKey }
+    { name: 'mistral', key: mistralKey },
+    { name: 'zai', key: zaiKey }
   ].filter(p => p.key && p.key.trim() !== '');
 
   // If no client keys configured or activeProvider requested
   let provider = activeProvider ? providers.find(p => p.name === activeProvider) : null;
   if (!provider) {
-    provider = providers.find(p => p.name === 'gemini') || { name: 'gemini', key: geminiKey };
+    provider = providers.find(p => p.name === 'gemini') || providers[0] || { name: 'gemini', key: geminiKey };
   }
 
   try {
@@ -785,18 +816,48 @@ export async function generateMetadata(
       if (srvRes && srvRes.title) return srvRes;
       throw new Error(`Could not generate AI vision metadata for ${file.name}`);
     } else {
-      const activeThirdPartyKeys = provider.name === 'groq'
+      const baseKeys = provider.name === 'groq'
         ? (allGroqKeys.length > 0 ? allGroqKeys : (provider.key ? [provider.key] : []))
-        : (allMistralKeys.length > 0 ? allMistralKeys : (provider.key ? [provider.key] : []));
+        : provider.name === 'zai'
+          ? (allZaiKeys.length > 0 ? allZaiKeys : (provider.key ? [provider.key] : []))
+          : (allMistralKeys.length > 0 ? allMistralKeys : (provider.key ? [provider.key] : []));
 
+      // Spread requests evenly across all configured Z.AI keys via round-robin to maximize free-tier throughput
+      let activeThirdPartyKeys = baseKeys;
+      if (provider.name === 'zai' && baseKeys.length > 1) {
+        const startIdx = zaiKeyCursor % baseKeys.length;
+        zaiKeyCursor = (zaiKeyCursor + 1) % baseKeys.length;
+        activeThirdPartyKeys = [...baseKeys.slice(startIdx), ...baseKeys.slice(0, startIdx)];
+      }
+
+      let lastRateLimitError: any = null;
       // Automatic 5-Key Failover: Try each configured key in the provider's pool
       for (const currentThirdPartyKey of activeThirdPartyKeys) {
         if (!currentThirdPartyKey) continue;
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         try {
-          const tpRes = await generateWithOpenAICompatible(file, settings, currentThirdPartyKey, provider.name as any);
+          const tpRes = await generateWithOpenAICompatible(file, settings, currentThirdPartyKey, provider.name as 'groq' | 'mistral' | 'zai', previewUrl, signal);
           if (tpRes && tpRes.title) return tpRes;
-        } catch (tpErr) {
+        } catch (tpErr: any) {
+          if (tpErr?.name === 'AbortError') throw tpErr;
+          if (String(tpErr?.message || '').includes('Rate Limit')) {
+            lastRateLimitError = tpErr;
+          }
           console.warn(`${provider.name} key failed, automatically failing over to next key:`, tpErr);
+        }
+      }
+
+      // For Z.AI free-tier concurrency spikes (429), do 1 polite backoff retry before falling back
+      if (provider.name === 'zai' && lastRateLimitError && activeThirdPartyKeys.length > 0 && !signal?.aborted) {
+        await new Promise(resolve => setTimeout(resolve, 1800));
+        if (!signal?.aborted) {
+          try {
+            const retryRes = await generateWithOpenAICompatible(file, settings, activeThirdPartyKeys[0], 'zai', previewUrl, signal);
+            if (retryRes && retryRes.title) return retryRes;
+          } catch (retryErr: any) {
+            if (retryErr?.name === 'AbortError') throw retryErr;
+            console.warn("Z.AI backoff retry failed, recovering via server Gemini Vision:", retryErr);
+          }
         }
       }
 
@@ -1782,10 +1843,19 @@ function repairJson(text: string): string {
   }
 }
 
-async function generateWithOpenAICompatible(file: File, settings: any, apiKey: string, provider: 'groq' | 'mistral') {
-  const url = provider === 'groq' 
-    ? "https://api.groq.com/openai/v1/chat/completions" 
-    : "https://api.mistral.ai/v1/chat/completions";
+async function generateWithOpenAICompatible(
+  file: File,
+  settings: any,
+  apiKey: string,
+  provider: 'groq' | 'mistral' | 'zai',
+  previewUrl?: string,
+  signal?: AbortSignal
+) {
+  const url = provider === 'groq'
+    ? "https://api.groq.com/openai/v1/chat/completions"
+    : provider === 'zai'
+      ? "https://api.z.ai/api/paas/v4/chat/completions"
+      : "https://api.mistral.ai/v1/chat/completions";
   
   const ext = file?.name.split('.').pop()?.toLowerCase() || '';
   const isSupportedImage = file && (
@@ -1797,10 +1867,13 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
   const isVideo = file && (file.type.startsWith('video/') || ['mp4', 'mov', 'avi', 'm4v', 'webm', 'mkv', 'wmv', 'flv', '3gp'].includes(ext));
 
   let imageData: string | undefined;
-  if (isSupportedImage) {
+  if (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg')) {
+    imageData = previewUrl;
+  } else if (isSupportedImage) {
     try {
-      // 256px is extremely safe and still enough for metadata analysis
-      imageData = await resizeImage(file, 256, 256, 0.4);
+      // 384px for Z.AI Vision (crisp detail, tiny payload) or 256px for Groq/Mistral
+      const maxPx = provider === 'zai' ? 384 : 256;
+      imageData = await resizeImage(file, maxPx, maxPx, provider === 'zai' ? 0.65 : 0.4);
     } catch (e) {
       console.error("Resize failed, falling back to compressed base64", e);
       try {
@@ -1831,10 +1904,12 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
     imageData = undefined;
   }
 
-  // Use active vision models if image is available (Groq Llama 4 Scout vision, Mistral Pixtral)
-  const model = provider === 'groq' 
+  // Use active vision models if image is available (Groq Llama 4 Scout, Mistral Pixtral, Z.AI GLM-4.6V-Flash $0 Free Vision)
+  const model = provider === 'groq'
     ? (imageData ? "meta-llama/llama-4-scout-17b-16e-instruct" : "llama-3.3-70b-versatile")
-    : (imageData ? "pixtral-12b-2409" : "mistral-small-latest");
+    : provider === 'zai'
+      ? (imageData ? "glm-4.6v-flash" : "glm-4.5-flash")
+      : (imageData ? "pixtral-12b-2409" : "mistral-small-latest");
 
   let prompt = getPrompt(settings, file?.name || "unnamed_file", isVideo, isEps);
   if (isEps) {
@@ -1843,38 +1918,37 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
   }
   const systemInstruction = "You are a stock metadata expert. You MUST return a valid JSON object. Do not include any other text or markdown formatting outside the JSON.";
   
-  // Groq/Mistral: Use string for text-only, array for vision
-  let content: any;
-  if (imageData) {
-    content = [
-      { type: "text", text: `${systemInstruction}\n\n${prompt}` },
-      {
-        type: "image_url",
-        image_url: {
-          url: imageData
-        }
-      }
-    ];
-  } else {
-    content = `${systemInstruction}\n\n${prompt}`;
-  }
+  const buildRequestBody = (useModel: string, withImage: boolean, disableThinking: boolean) => {
+    const content: any = (withImage && imageData)
+      ? [
+          { type: "text", text: `${systemInstruction}\n\n${prompt}` },
+          {
+            type: "image_url",
+            image_url: {
+              url: imageData
+            }
+          }
+        ]
+      : `${systemInstruction}\n\n${prompt}`;
 
-  const requestBody = {
-    model,
-    messages: [
-      { role: "user", content: content }
-    ],
-    // JSON mode can sometimes cause 400 errors with vision models in some providers
-    response_format: imageData ? undefined : { type: "json_object" },
-    temperature: 0.3,
-    max_tokens: 1024
+    const payload: Record<string, any> = {
+      model: useModel,
+      messages: [
+        { role: "user", content }
+      ],
+      temperature: 0.3,
+      max_tokens: 1024
+    };
+    if (!withImage && provider !== 'zai') {
+      payload.response_format = { type: "json_object" };
+    }
+    if (provider === 'zai' && disableThinking) {
+      payload.thinking = { type: "disabled" };
+    }
+    return payload;
   };
 
-  try {
-    // Keep per-3P-key timeout bounded at 22s so failover to next key or Gemini completes well inside batch limit
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 22000);
-
+  const sendProxyRequest = async (payload: Record<string, any>, reqSignal: AbortSignal) => {
     let response = await fetch("/api/ai-proxy", {
       method: "POST",
       headers: {
@@ -1883,9 +1957,9 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
       body: JSON.stringify({
         url,
         apiKey,
-        body: requestBody
+        body: payload
       }),
-      signal: controller.signal
+      signal: reqSignal
     });
 
     const proxyCt = response.headers.get('content-type') || '';
@@ -1897,52 +1971,80 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
           "Authorization": `Bearer ${apiKey}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify(requestBody),
-        signal: controller.signal
+        body: JSON.stringify(payload),
+        signal: reqSignal
       });
     }
+    return response;
+  };
 
-    clearTimeout(timeoutId);
-
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      const msg = errorData.error?.message || errorData.message || `API Error (${response.status})`;
-      
-      if (response.status === 429) throw new Error(`${provider.toUpperCase()} Rate Limit: Too many requests. Please wait.`);
-      if (response.status === 401) throw new Error(`${provider.toUpperCase()} Error: Invalid API Key.`);
-      
-      throw new Error(`${provider.toUpperCase()}: ${msg}`);
+  try {
+    // Keep per-3P-key timeout bounded at 24s so failover completes well inside batch limit
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 24000);
+    const onParentAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timeoutId);
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      signal.addEventListener('abort', onParentAbort, { once: true });
     }
 
-    const data = await response.json();
-    if (!data.choices?.[0]?.message?.content) {
-      throw new Error(`Empty response from ${provider.toUpperCase()}.`);
-    }
+    try {
+      let response = await sendProxyRequest(buildRequestBody(model, Boolean(imageData), provider === 'zai'), controller.signal);
 
-    const result = JSON.parse(repairJson(data.choices[0].message.content));
-    result.rating = result.rating || 5;
-
-    if (!result.description || String(result.description).trim().length < 15) {
-      const cleanFileTitle = file?.name ? file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, ' ') : (result.title || "Stock Asset");
-      const nameWords = cleanFileTitle.split(/\s+/).filter(Boolean);
-      result.description = generateUniqueImageDescription(
-        result.title || cleanFileTitle,
-        nameWords,
-        {
-          filename: file.name,
-          isVector: isEps,
-          isVideo,
-          category: result.category || 'Objects',
-          keywords: result.keywords || '',
-          minWords: settings?.minDescriptionWords || 20,
-          maxWords: settings?.maxDescriptionWords || 45
+      // If Z.AI rejects thinking param or vision payload with 400/404, gracefully retry on free glm-4.5-flash text mode
+      if (provider === 'zai' && (response.status === 400 || response.status === 404)) {
+        const retryModel = imageData ? "glm-4.6v-flash" : "glm-4.5-flash";
+        response = await sendProxyRequest(buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
+        if (!response.ok && imageData) {
+          response = await sendProxyRequest(buildRequestBody("glm-4.5-flash", false, false), controller.signal);
         }
-      );
-    }
-    
-    const targetKWCount = settings.maxKeywords || 50;
-    const activeKwStyle = settings.keywordStyle || (settings.singleWordKeywords ? 'single' : 'mixed');
-    result.keywords = ensure100PercentKeywords(
+      }
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        const msg = errorData.error?.message || errorData.message || `API Error (${response.status})`;
+        
+        if (response.status === 429) throw new Error(`${provider.toUpperCase()} Rate Limit: Too many requests. Please wait.`);
+        if (response.status === 401) throw new Error(`${provider.toUpperCase()} Error: Invalid API Key.`);
+        
+        throw new Error(`${provider.toUpperCase()}: ${msg}`);
+      }
+
+      const data = await response.json();
+      const rawContent = data.choices?.[0]?.message?.content;
+      if (!rawContent) {
+        throw new Error(`Empty response from ${provider.toUpperCase()}.`);
+      }
+
+      // Strip optional GLM reasoning tags (<think>...</think>) before JSON repair
+      const cleanedContent = String(rawContent).replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      const result = JSON.parse(repairJson(cleanedContent));
+      result.rating = result.rating || 5;
+
+      if (!result.description || String(result.description).trim().length < 15) {
+        const cleanFileTitle = file?.name ? file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, ' ') : (result.title || "Stock Asset");
+        const nameWords = cleanFileTitle.split(/\s+/).filter(Boolean);
+        result.description = generateUniqueImageDescription(
+          result.title || cleanFileTitle,
+          nameWords,
+          {
+            filename: file.name,
+            isVector: isEps,
+            isVideo,
+            category: result.category || 'Objects',
+            keywords: result.keywords || '',
+            minWords: settings?.minDescriptionWords || 20,
+            maxWords: settings?.maxDescriptionWords || 45
+          }
+        );
+      }
+
+      const targetKWCount = settings.maxKeywords || 50;
+      const activeKwStyle = settings.keywordStyle || (settings.singleWordKeywords ? 'single' : 'mixed');
+      result.keywords = ensure100PercentKeywords(
       result.keywords, 
       result.title, 
       result.description, 
@@ -1978,8 +2080,14 @@ async function generateWithOpenAICompatible(file: File, settings: any, apiKey: s
     );
     result.keywords = sanitizedKwObj.keywords;
 
-    result.keywordScore = calculateKeywordScore(result.keywords, settings.minKeywords || 20, targetKWCount);
-    return result;
+      result.keywordScore = calculateKeywordScore(result.keywords, settings.minKeywords || 20, targetKWCount);
+      return result;
+    } finally {
+      clearTimeout(timeoutId);
+      if (signal) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+    }
   } catch (error: any) {
     console.warn(`${provider} API Error:`, error);
     throw error;

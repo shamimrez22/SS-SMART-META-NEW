@@ -671,10 +671,12 @@ const initialSaved = getSavedConfig();
 
 export default function App() {
   const [apiConfig, setApiConfig] = useState<ApiConfig>(() => {
-    return initialSaved?.apiConfig || {
+    return {
       gemini: ['', '', '', '', ''],
       groq: ['', '', '', '', ''],
-      mistral: ['', '', '', '', '']
+      mistral: ['', '', '', '', ''],
+      zai: ['', '', '', '', ''],
+      ...(initialSaved?.apiConfig || {})
     };
   });
 
@@ -1449,6 +1451,10 @@ export default function App() {
           
           if (savedApi) {
             setApiConfig(prev => ({
+              gemini: ['', '', '', '', ''],
+              groq: ['', '', '', '', ''],
+              mistral: ['', '', '', '', ''],
+              zai: ['', '', '', '', ''],
               ...prev,
               ...savedApi
             }));
@@ -1499,7 +1505,14 @@ export default function App() {
                 setApiConfig(prev => {
                   const hasLocalKeys = Object.values(prev || {}).some((arr: any) => Array.isArray(arr) && arr.some((k: string) => k && k.trim()));
                   if (!hasLocalKeys) {
-                    return { ...prev, ...srvData.apiConfig };
+                    return {
+                      gemini: ['', '', '', '', ''],
+                      groq: ['', '', '', '', ''],
+                      mistral: ['', '', '', '', ''],
+                      zai: ['', '', '', '', ''],
+                      ...prev,
+                      ...srvData.apiConfig
+                    };
                   }
                   return prev;
                 });
@@ -2902,7 +2915,7 @@ export default function App() {
 
     pushUndoSnapshot(`Regenerate "${fileMetadata.filename}"`, filesRef.current);
 
-    let providerToUse: 'gemini' | 'groq' | 'mistral' = (activeKey?.provider as any) || 'gemini';
+    let providerToUse: keyof ApiConfig = (activeKey?.provider as keyof ApiConfig) || 'gemini';
     const activeKeyIdx = (activeKey && typeof activeKey.index === 'number') ? activeKey.index : 0;
     let currentKey = (apiConfig?.[providerToUse]?.[activeKeyIdx] || '').trim();
     if (!currentKey) {
@@ -2914,9 +2927,11 @@ export default function App() {
       providerToUse = 'gemini';
     } else if (currentKey.startsWith('gsk_')) {
       providerToUse = 'groq';
+    } else if (/^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i.test(currentKey)) {
+      providerToUse = 'zai';
     }
 
-    if (providerToUse !== 'groq' && providerToUse !== 'mistral') {
+    if (providerToUse !== 'groq' && providerToUse !== 'mistral' && providerToUse !== 'zai') {
       providerToUse = 'gemini';
     }
 
@@ -3098,7 +3113,7 @@ export default function App() {
 
     pushUndoSnapshot(`Bulk Metadata Generation`, allCurrentFiles);
 
-    let providerToUse: 'gemini' | 'groq' | 'mistral' = (activeKey?.provider as any) || 'gemini';
+    let providerToUse: keyof ApiConfig = (activeKey?.provider as keyof ApiConfig) || 'gemini';
     const activeKeyIdx = (activeKey && typeof activeKey.index === 'number') ? activeKey.index : 0;
     let currentKey = (apiConfig?.[providerToUse]?.[activeKeyIdx] || '').trim();
     if (!currentKey) {
@@ -3110,9 +3125,11 @@ export default function App() {
       providerToUse = 'gemini';
     } else if (currentKey.startsWith('gsk_')) {
       providerToUse = 'groq';
+    } else if (/^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i.test(currentKey)) {
+      providerToUse = 'zai';
     }
 
-    if (providerToUse !== 'groq' && providerToUse !== 'mistral') {
+    if (providerToUse !== 'groq' && providerToUse !== 'mistral' && providerToUse !== 'zai') {
       providerToUse = 'gemini';
     }
 
@@ -3396,8 +3413,13 @@ export default function App() {
     setApiStatus(prev => ({ ...prev, [`${provider}-${index}`]: 'testing' }));
     const result = await testApiConnection(provider, cleanKey);
     
-    setApiStatus(prev => ({ ...prev, [`${provider}-${index}`]: 'connected' }));
-    showNotification(result.message || `✓ ${provider.toUpperCase()} Slot #${index + 1} Connected! Key is active in 5-key pool.`, 'success');
+    if (result.success === false) {
+      setApiStatus(prev => ({ ...prev, [`${provider}-${index}`]: 'failed' }));
+      showNotification(result.message || `Invalid ${provider.toUpperCase()} API key in Slot #${index + 1}.`, 'error');
+    } else {
+      setApiStatus(prev => ({ ...prev, [`${provider}-${index}`]: 'connected' }));
+      showNotification(result.message || `✓ ${provider.toUpperCase()} Slot #${index + 1} Connected! Key is active in 5-key pool.`, 'success');
+    }
   };
 
   const getCleanKeywordsList = (raw: string, max: number = 49) => {

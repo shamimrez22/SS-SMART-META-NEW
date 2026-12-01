@@ -852,7 +852,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               value={activeKey.provider}
               onChange={(e) => {
                 const provider = e.target.value as keyof ApiConfig;
-                const firstReadyIndex = apiConfig[provider].findIndex(key => key.trim() !== '');
+                const firstReadyIndex = (apiConfig[provider] || []).findIndex(key => key && key.trim() !== '');
                 setActiveKey({ provider, index: firstReadyIndex !== -1 ? firstReadyIndex : 0 });
               }}
               className={cn(
@@ -865,6 +865,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               <option value="gemini">Gemini</option>
               <option value="groq">Groq</option>
               <option value="mistral">Mistral</option>
+              <option value="zai">Z.AI (Free GLM)</option>
             </select>
           </div>
 

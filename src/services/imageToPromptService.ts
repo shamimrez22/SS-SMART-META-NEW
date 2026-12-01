@@ -59,6 +59,7 @@ export interface PromptGenOptions {
     gemini?: string[];
     groq?: string[];
     mistral?: string[];
+    zai?: string[];
   };
   modelName?: string;
   turboSpeed?: boolean; // Ultra-fast compression & latency reduction
