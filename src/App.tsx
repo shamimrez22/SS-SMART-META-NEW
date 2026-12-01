@@ -2419,110 +2419,229 @@ export default function App() {
       let companionWorkspaceId: string | null = null;
       let companionWrittenOnDisk = false;
 
+      // Helper: Verify the exact immediate parent directory and on-disk filename of a file handle
+      // so we NEVER write a duplicate copy into a wrong folder or parent folder!
+      const resolveVerifiedParentDir = async (
+        candidateDir: any,
+        handle: any,
+        fallbackDiskName: string
+      ): Promise<{ parentDir: any | null; diskName: string }> => {
+        if (candidateDir && handle && typeof candidateDir.resolve === 'function') {
+          try {
+            const relParts: string[] | null = await candidateDir.resolve(handle);
+            if (Array.isArray(relParts) && relParts.length > 0) {
+              let dirCursor = candidateDir;
+              for (let p = 0; p < relParts.length - 1; p++) {
+                dirCursor = await dirCursor.getDirectoryHandle(relParts[p]);
+              }
+              return { parentDir: dirCursor, diskName: relParts[relParts.length - 1] };
+            }
+            // handle is NOT inside candidateDir (e.g. picked from another folder via showOpenFilePicker)
+            return { parentDir: null, diskName: handle.name || fallbackDiskName };
+          } catch {}
+        }
+        if (candidateDir && typeof candidateDir.getFileHandle === 'function') {
+          const checkName = handle?.name || fallbackDiskName;
+          if (checkName) {
+            try {
+              await candidateDir.getFileHandle(checkName);
+              return { parentDir: candidateDir, diskName: checkName };
+            } catch {}
+          }
+        }
+        return { parentDir: null, diskName: handle?.name || fallbackDiskName };
+      };
+
+      // Helper: Zero-Duplicate Main-File Write + Optional Rename on Disk
+      // Guarantees the main file itself is updated in-place and NEVER leaves both old + new files behind!
+      const writeAndRenameZeroDuplicate = async (params: {
+        blob: Blob;
+        handle: any;
+        candidateDir: any;
+        currentName: string;
+        desiredName: string;
+        shouldRename: boolean;
+      }): Promise<{ written: boolean; renamed: boolean; finalHandle: any; finalName: string }> => {
+        const { blob, candidateDir, currentName, desiredName, shouldRename } = params;
+        let handle = params.handle;
+        const { parentDir, diskName } = await resolveVerifiedParentDir(candidateDir, handle, currentName);
+        const actualOldName = diskName || currentName;
+        const wantRename = Boolean(shouldRename && desiredName && actualOldName && desiredName.toLowerCase() !== actualOldName.toLowerCase());
+
+        // Ensure readwrite permission on handle and verified parentDir
+        const ensureRW = async (h: any) => {
+          if (!h || typeof h.queryPermission !== 'function') return;
+          try {
+            const qp = await h.queryPermission({ mode: 'readwrite' });
+            if (qp !== 'granted' && typeof h.requestPermission === 'function') {
+              await h.requestPermission({ mode: 'readwrite' });
+            }
+          } catch {}
+        };
+        await ensureRW(handle);
+        await ensureRW(parentDir);
+
+        // PATH 1: No rename needed (or autoSyncFilenameWithTitle disabled) -> overwrite main file directly in-place
+        if (!wantRename) {
+          let targetHandle = handle;
+          if (!targetHandle && parentDir && typeof parentDir.getFileHandle === 'function') {
+            try {
+              targetHandle = await parentDir.getFileHandle(actualOldName);
+            } catch {}
+          }
+          if (targetHandle && typeof targetHandle.createWritable === 'function') {
+            try {
+              const w = await targetHandle.createWritable({ keepExistingData: false });
+              await w.write(blob);
+              await w.close();
+              return { written: true, renamed: true, finalHandle: targetHandle, finalName: actualOldName };
+            } catch (wErr) {
+              console.warn("Direct in-place overwrite warning:", wErr);
+            }
+          }
+          return { written: false, renamed: false, finalHandle: handle, finalName: actualOldName };
+        }
+
+        // PATH 2: Rename wanted -> First try atomic FileSystemFileHandle.move() BEFORE writing (0 extra files!)
+        if (handle && typeof (handle as any).move === 'function') {
+          let movedAtomically = false;
+          try {
+            if (parentDir) {
+              await (handle as any).move(parentDir, desiredName);
+            } else {
+              await (handle as any).move(desiredName);
+            }
+            movedAtomically = true;
+          } catch {
+            try {
+              await (handle as any).move(desiredName);
+              movedAtomically = true;
+            } catch {}
+          }
+          if (movedAtomically && typeof handle.createWritable === 'function') {
+            try {
+              const w = await handle.createWritable({ keepExistingData: false });
+              await w.write(blob);
+              await w.close();
+              return { written: true, renamed: true, finalHandle: handle, finalName: desiredName };
+            } catch (moveWriteErr) {
+              console.warn("Post-move write warning:", moveWriteErr);
+            }
+          }
+        }
+
+        // PATH 3: Verified parent directory replace-in-place WITHOUT pre-writing/locking the old file first!
+        // If deleting the old file fails for any reason, immediately roll back the new file and update the original file in-place so 0 duplicates ever remain!
+        if (parentDir && typeof parentDir.getFileHandle === 'function') {
+          let createdNewFile = false;
+          try {
+            // Check if desiredName already existed before we touch it
+            let desiredAlreadyExisted = false;
+            try {
+              await parentDir.getFileHandle(desiredName);
+              desiredAlreadyExisted = true;
+            } catch {}
+
+            const newHandle = await parentDir.getFileHandle(desiredName, { create: true });
+            if (newHandle && typeof newHandle.createWritable === 'function') {
+              const w = await newHandle.createWritable({ keepExistingData: false });
+              await w.write(blob);
+              await w.close();
+              createdNewFile = !desiredAlreadyExisted;
+
+              // Delete the old file cleanly (with retries & handle.remove fallback)
+              let oldRemoved = false;
+              for (let attempt = 0; attempt < 8; attempt++) {
+                try {
+                  await parentDir.removeEntry(actualOldName);
+                  oldRemoved = true;
+                  break;
+                } catch {
+                  if (handle && typeof (handle as any).remove === 'function') {
+                    try {
+                      await (handle as any).remove();
+                      oldRemoved = true;
+                      break;
+                    } catch {}
+                  }
+                  await new Promise(r => setTimeout(r, 120));
+                }
+              }
+
+              // Double-check on disk that the old filename is truly gone (zero duplicates!)
+              if (oldRemoved) {
+                try {
+                  await parentDir.getFileHandle(actualOldName);
+                  oldRemoved = false; // Still present on disk
+                } catch {
+                  oldRemoved = true; // Confirmed gone!
+                }
+              }
+
+              if (oldRemoved) {
+                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName };
+              }
+
+              // ROLLBACK: OS refused to remove the old file -> delete the newly created copy immediately so NEVER 2 copies!
+              if (createdNewFile) {
+                try {
+                  await parentDir.removeEntry(desiredName);
+                } catch {}
+              }
+            }
+          } catch (dirReplaceErr) {
+            if (createdNewFile) {
+              try {
+                await parentDir.removeEntry(desiredName);
+              } catch {}
+            }
+            console.warn("Directory replace fallback to direct main-file write:", dirReplaceErr);
+          }
+        }
+
+        // PATH 4: Standalone file handle (or OS blocked delete) -> Embed metadata directly into the ORIGINAL main file (0 duplicates!)
+        if (handle && typeof handle.createWritable === 'function') {
+          try {
+            const w = await handle.createWritable({ keepExistingData: false });
+            await w.write(blob);
+            await w.close();
+            return { written: true, renamed: false, finalHandle: handle, finalName: actualOldName };
+          } catch (directErr) {
+            console.warn("Direct main-file write warning:", directErr);
+          }
+        }
+
+        return { written: false, renamed: false, finalHandle: handle, finalName: actualOldName };
+      };
+
       // Only write to disk if we have valid non-empty embedded file bytes
       if (outputBlob && outputBlob.size > 100) {
         const currentDiskName = origHandle?.name || (fileMetadata as any).currentDiskFilename || (fileMetadata as any).initialDiskFilename || originalFilename;
+        const allowRename = settings.autoSyncFilenameWithTitle !== false;
+        const desiredDiskFilename = allowRename ? targetFilename : currentDiskName;
 
-        // STAGE A: Write embedded EXIF, IPTC & XMP directly into the ORIGINAL file handle FIRST (e.g. "1 (1).jpg")
-        // This guarantees 100% that even if the user inspects the original file or before rename completes, all metadata & 5 stars are inside it!
-        if (origHandle && typeof origHandle.createWritable === 'function') {
-          try {
-            if (typeof origHandle.queryPermission === 'function') {
-              try {
-                const qp = await origHandle.queryPermission({ mode: 'readwrite' });
-                if (qp !== 'granted' && typeof origHandle.requestPermission === 'function') {
-                  await origHandle.requestPermission({ mode: 'readwrite' });
-                }
-              } catch {}
-            }
-            const writableOrig = await origHandle.createWritable({ keepExistingData: false });
-            await writableOrig.write(outputBlob);
-            await writableOrig.close();
-            writtenInPlace = true;
+        const mainWriteRes = await writeAndRenameZeroDuplicate({
+          blob: outputBlob,
+          handle: origHandle,
+          candidateDir: targetDir,
+          currentName: currentDiskName,
+          desiredName: desiredDiskFilename,
+          shouldRename: allowRename
+        });
 
-            // STAGE B: Atomically rename the original file in-place on disk via FileSystemFileHandle.move()
-            if (typeof (origHandle as any).move === 'function' && targetFilename && targetFilename !== currentDiskName) {
-              try {
-                if (targetDir) {
-                  await (origHandle as any).move(targetDir, targetFilename);
-                } else {
-                  await (origHandle as any).move(targetFilename);
-                }
-                renamedOnDisk = true;
-                (fileMetadata as any).currentDiskFilename = targetFilename;
-              } catch {
-                try {
-                  await (origHandle as any).move(targetFilename);
-                  renamedOnDisk = true;
-                  (fileMetadata as any).currentDiskFilename = targetFilename;
-                } catch (moveErr) {
-                  console.warn("origHandle.move rename fallback to targetDir:", moveErr);
-                }
-              }
-            } else if (targetFilename === currentDiskName) {
-              renamedOnDisk = true;
-            }
-          } catch (origWriteErr) {
-            console.warn("Stage A origHandle write warning:", origWriteErr);
-          }
+        writtenInPlace = mainWriteRes.written;
+        renamedOnDisk = mainWriteRes.renamed;
+        if (mainWriteRes.finalHandle) {
+          origHandle = mainWriteRes.finalHandle;
+          fileMetadata.handle = mainWriteRes.finalHandle;
+          fileHandlesRef.current[id] = mainWriteRes.finalHandle;
+        }
+        if (mainWriteRes.written) {
+          targetFilename = mainWriteRes.finalName;
+          (fileMetadata as any).currentDiskFilename = mainWriteRes.finalName;
         }
 
-        // STAGE C: Directory Handle Write & Old File Removal (if not already renamed via Stage B)
-        if ((!writtenInPlace || !renamedOnDisk) && targetDir && typeof targetDir.getFileHandle === 'function') {
-          try {
-            if (typeof targetDir.queryPermission === 'function') {
-              try {
-                const perm = await targetDir.queryPermission({ mode: 'readwrite' });
-                if (perm !== 'granted' && typeof targetDir.requestPermission === 'function') {
-                  await targetDir.requestPermission({ mode: 'readwrite' });
-                }
-              } catch {}
-            }
-
-            const activeWriteHandle = await targetDir.getFileHandle(targetFilename, { create: true });
-            if (activeWriteHandle && typeof activeWriteHandle.createWritable === 'function') {
-              const writable = await activeWriteHandle.createWritable({ keepExistingData: false });
-              await writable.write(outputBlob);
-              await writable.close();
-              writtenInPlace = true;
-              origHandle = activeWriteHandle;
-              fileMetadata.handle = activeWriteHandle;
-              fileHandlesRef.current[id] = activeWriteHandle;
-
-              if (targetFilename.toLowerCase() !== currentDiskName.toLowerCase()) {
-                const oldNames = new Set<string>();
-                if (currentDiskName) oldNames.add(currentDiskName);
-                if (originalFilename) oldNames.add(originalFilename);
-                if (fileMetadata.originalFilename) oldNames.add(fileMetadata.originalFilename);
-                if ((fileMetadata as any).initialDiskFilename) oldNames.add((fileMetadata as any).initialDiskFilename);
-                if ((fileMetadata as any).currentDiskFilename) oldNames.add((fileMetadata as any).currentDiskFilename);
-
-                for (const oldName of oldNames) {
-                  if (!oldName || oldName.toLowerCase() === targetFilename.toLowerCase()) continue;
-                  for (let attempt = 0; attempt < 3; attempt++) {
-                    try {
-                      await targetDir.removeEntry(oldName);
-                      renamedOnDisk = true;
-                      break;
-                    } catch {
-                      await new Promise(r => setTimeout(r, 60));
-                    }
-                  }
-                }
-              } else {
-                renamedOnDisk = true;
-              }
-              (fileMetadata as any).currentDiskFilename = targetFilename;
-            }
-          } catch (dirErr) {
-            console.warn("Stage C targetDir write warning:", dirErr);
-          }
-        }
-
-        // STAGE D (FREEPIK VECTOR + PREVIEW JPG PAIR SYNC):
-        // When embedding an EPS/AI/SVG vector, automatically locate any matching companion preview JPG/JPEG
-        // (e.g. "1 (1).jpg" matching "1 (1).eps"), embed the EXACT SAME Freepik-compliant IPTC + XMP + EXIF
-        // metadata into it, and rename it to match the EPS basename so Freepik auto-populates Title & Keywords!
+        // STAGE D (FREEPIK VECTOR + PREVIEW JPG PAIR SYNC — ZERO DUPLICATE):
         const lowerExt = extPart.replace(/^\./, '').toLowerCase();
         if (['eps', 'ai', 'svg'].includes(lowerExt)) {
           try {
@@ -2539,6 +2658,7 @@ export default function App() {
             let compHandle: any = null;
             let compOriginalName = '';
             let compWorkspaceItem: StockMetadata | undefined = undefined;
+            let compDir: any = targetDir;
 
             // 1. Check loaded workspace items for a matching JPG/JPEG preview
             for (const candBase of origBaseNames) {
@@ -2555,19 +2675,20 @@ export default function App() {
               if (compWorkspaceItem) {
                 compFile = fileObjectsRef.current[compWorkspaceItem.id] || fileObjects[compWorkspaceItem.id] || null;
                 compHandle = compWorkspaceItem.handle || fileHandlesRef.current[compWorkspaceItem.id] || (compFile as any)?.handle || null;
-                compOriginalName = (compWorkspaceItem as any).currentDiskFilename || compWorkspaceItem.originalFilename || compWorkspaceItem.filename;
+                compDir = (compWorkspaceItem as any).parentDirHandle || (compFile as any)?.parentDirHandle || targetDir;
+                compOriginalName = compHandle?.name || (compWorkspaceItem as any).currentDiskFilename || compWorkspaceItem.originalFilename || compWorkspaceItem.filename;
                 break;
               }
             }
 
             // 2. Check targetDir directly on disk for a matching .jpg/.jpeg preview (even if user only loaded Vector tab!)
-            if ((!compFile || !compHandle) && targetDir && typeof targetDir.getFileHandle === 'function') {
+            if ((!compFile || !compHandle) && compDir && typeof compDir.getFileHandle === 'function') {
               const jpgExts = ['.jpg', '.jpeg', '.JPG', '.JPEG'];
               for (const candBase of origBaseNames) {
                 if (compHandle && compFile) break;
                 for (const je of jpgExts) {
                   try {
-                    const fh = await targetDir.getFileHandle(`${candBase}${je}`);
+                    const fh = await compDir.getFileHandle(`${candBase}${je}`);
                     if (fh) {
                       compHandle = fh;
                       compOriginalName = fh.name || `${candBase}${je}`;
@@ -2590,66 +2711,28 @@ export default function App() {
                 rating: ratingVal
               });
               companionJpgBlobResult = embeddedCompJpg;
-              companionJpgFilenameResult = targetJpgFilename;
 
-              // Write & rename companion JPG in-place on disk so Freepik pairs & auto-fills Title + Keywords
-              let compWritten = false;
-              let compRenamed = false;
-              if (compHandle && typeof compHandle.createWritable === 'function') {
-                try {
-                  if (typeof compHandle.queryPermission === 'function') {
-                    const qp = await compHandle.queryPermission({ mode: 'readwrite' });
-                    if (qp !== 'granted' && typeof compHandle.requestPermission === 'function') {
-                      await compHandle.requestPermission({ mode: 'readwrite' });
-                    }
-                  }
-                  const cw = await compHandle.createWritable({ keepExistingData: false });
-                  await cw.write(embeddedCompJpg);
-                  await cw.close();
-                  compWritten = true;
-                  if (typeof (compHandle as any).move === 'function' && targetJpgFilename !== compOriginalName) {
-                    try {
-                      if (targetDir) await (compHandle as any).move(targetDir, targetJpgFilename);
-                      else await (compHandle as any).move(targetJpgFilename);
-                      compRenamed = true;
-                    } catch {
-                      try {
-                        await (compHandle as any).move(targetJpgFilename);
-                        compRenamed = true;
-                      } catch {}
-                    }
-                  } else if (targetJpgFilename === compOriginalName) {
-                    compRenamed = true;
-                  }
-                } catch {}
-              }
+              const compRes = await writeAndRenameZeroDuplicate({
+                blob: embeddedCompJpg,
+                handle: compHandle,
+                candidateDir: compDir,
+                currentName: compOriginalName,
+                desiredName: allowRename ? targetJpgFilename : compOriginalName,
+                shouldRename: allowRename
+              });
 
-              if ((!compWritten || !compRenamed) && targetDir && typeof targetDir.getFileHandle === 'function') {
-                try {
-                  const newCompHandle = await targetDir.getFileHandle(targetJpgFilename, { create: true });
-                  if (newCompHandle && typeof newCompHandle.createWritable === 'function') {
-                    const cw = await newCompHandle.createWritable({ keepExistingData: false });
-                    await cw.write(embeddedCompJpg);
-                    await cw.close();
-                    compWritten = true;
-                    compHandle = newCompHandle;
-                    if (compOriginalName && compOriginalName.toLowerCase() !== targetJpgFilename.toLowerCase()) {
-                      try {
-                        await targetDir.removeEntry(compOriginalName);
-                        compRenamed = true;
-                      } catch {}
-                    }
-                  }
-                } catch {}
-              }
+              const finalCompName = compRes.written ? compRes.finalName : (allowRename ? targetJpgFilename : compOriginalName);
+              companionJpgFilenameResult = finalCompName;
+              const compWritten = compRes.written;
+              if (compRes.finalHandle) compHandle = compRes.finalHandle;
 
               // Sync companion JPG row in workspace table if it was also loaded
               if (compWorkspaceItem) {
                 companionWorkspaceId = compWorkspaceItem.id;
                 companionWrittenOnDisk = compWritten;
-                const updatedCompFile = new File([embeddedCompJpg], targetJpgFilename, { type: 'image/jpeg' });
+                const updatedCompFile = new File([embeddedCompJpg], finalCompName, { type: 'image/jpeg' });
                 if (compHandle) (updatedCompFile as any).handle = compHandle;
-                if (targetDir) (updatedCompFile as any).parentDirHandle = targetDir;
+                if (compDir) (updatedCompFile as any).parentDirHandle = compDir;
                 fileObjectsRef.current[compWorkspaceItem.id] = updatedCompFile;
                 setFileObjects(prev => ({ ...prev, [compWorkspaceItem!.id]: updatedCompFile }));
                 if (compHandle) fileHandlesRef.current[compWorkspaceItem.id] = compHandle;
@@ -2662,11 +2745,11 @@ export default function App() {
                     keywords: kwVal,
                     category: catVal,
                     rating: ratingVal,
-                    filename: targetJpgFilename,
+                    filename: finalCompName,
                     status: compWritten ? 'saved' : 'completed',
                     handle: compHandle || filesRef.current[compIdx].handle
                   };
-                  if (compWritten) (filesRef.current[compIdx] as any).currentDiskFilename = targetJpgFilename;
+                  if (compWritten) (filesRef.current[compIdx] as any).currentDiskFilename = finalCompName;
                 }
                 setFiles(prev => prev.map(x => x.id === compWorkspaceItem!.id ? {
                   ...x,
@@ -2675,7 +2758,7 @@ export default function App() {
                   keywords: kwVal,
                   category: catVal,
                   rating: ratingVal,
-                  filename: targetJpgFilename,
+                  filename: finalCompName,
                   status: compWritten ? 'saved' : 'completed',
                   handle: compHandle || x.handle
                 } : x));
@@ -3400,7 +3483,7 @@ export default function App() {
     showNotification("✓ Bulk metadata generation finished! Click 'Undo' (Ctrl+Z) anytime to revert changes.", "success");
   };
 
-  const handleTestConnection = async (provider: keyof ApiConfig, index: number) => {
+  const handleTestConnection = async (provider: keyof ApiConfig, index: number): Promise<{ success: boolean; message?: string }> => {
     const rawKey = apiConfig[provider]?.[index] || '';
     const cleanKey = rawKey.trim().replace(/^["']|["']$/g, '');
     
@@ -3414,6 +3497,7 @@ export default function App() {
       setApiStatus(prev => ({ ...prev, [`${provider}-${index}`]: 'connected' }));
       showNotification(result.message || `✓ ${provider.toUpperCase()} Slot #${index + 1} Connected! Key is active in 5-key pool.`, 'success');
     }
+    return result;
   };
 
   const getCleanKeywordsList = (raw: string, max: number = 49) => {
@@ -5888,6 +5972,28 @@ export default function App() {
           try { inputEl.value = ''; } catch {}
         }}
       />
+      {notification && (
+        <div
+          className={cn(
+            "fixed top-4 right-4 z-[400] max-w-md px-4 py-3 rounded-lg shadow-2xl border text-xs font-semibold flex items-center gap-2.5 backdrop-blur-md animate-in fade-in slide-in-from-top-2 duration-150",
+            notification.type === 'success'
+              ? "bg-emerald-950/95 border-emerald-500/60 text-emerald-100"
+              : notification.type === 'error'
+                ? "bg-rose-950/95 border-rose-500/60 text-rose-100"
+                : "bg-slate-900/95 border-cyan-500/50 text-cyan-100"
+          )}
+        >
+          <span className="flex-1 break-words">{notification.message}</span>
+          <button
+            type="button"
+            onClick={() => setNotification(null)}
+            className="text-white/70 hover:text-white cursor-pointer shrink-0 px-1"
+            aria-label="Dismiss notification"
+          >
+            ✕
+          </button>
+        </div>
+      )}
     </div>
   );
 

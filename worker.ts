@@ -2,6 +2,7 @@ const ALLOWED_AI_PROXY_URLS = new Set<string>([
   "https://api.groq.com/openai/v1/chat/completions",
   "https://api.mistral.ai/v1/chat/completions",
   "https://api.z.ai/api/paas/v4/chat/completions",
+  "https://api.z.ai/api/coding/paas/v4/chat/completions",
   "https://open.bigmodel.cn/api/paas/v4/chat/completions",
 ]);
 
@@ -94,35 +95,57 @@ async function handleTestKey(request: Request): Promise<Response> {
         message: "Invalid Z.AI key format. Copy the full {API Key ID}.{secret} key from z.ai.",
       });
     }
-    try {
-      const res = await fetch("https://api.z.ai/api/paas/v4/chat/completions", {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${cleanKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "glm-4.5-flash",
-          messages: [{ role: "user", content: "ok" }],
-          max_tokens: 4,
-        }),
-      });
-      if (res.ok) {
-        return jsonResponse({ success: true, message: "✓ Connected to Z.AI (GLM Free Vision)! Key verified." });
-      }
-      if (res.status === 401 || res.status === 403) {
-        return jsonResponse({
-          success: false,
-          message: "Z.AI rejected this API key (401). Please verify your {API Key ID}.{secret} key.",
+    const candidates = [
+      { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.5-flash", label: "Z.AI General (glm-4.5-flash)" },
+      { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.6v-flash", label: "Z.AI Vision (glm-4.6v-flash)" },
+      { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.7-flash", label: "Z.AI General (glm-4.7-flash)" },
+      { url: "https://api.z.ai/api/coding/paas/v4/chat/completions", model: "glm-4.5-flash", label: "Z.AI Coding Plan (glm-4.5-flash)" },
+      { url: "https://open.bigmodel.cn/api/paas/v4/chat/completions", model: "glm-4.5-flash", label: "BigModel (glm-4.5-flash)" },
+    ];
+    let lastErrMsg = "Z.AI rejected this API key. Check your key or account package on z.ai.";
+    for (const cand of candidates) {
+      try {
+        const res = await fetch(cand.url, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${cleanKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            model: cand.model,
+            messages: [{ role: "user", content: "ok" }],
+            max_tokens: 4,
+          }),
         });
+        if (res.ok) {
+          return jsonResponse({
+            success: true,
+            endpoint: cand.url,
+            model: cand.model,
+            message: `✓ Connected to ${cand.label}! Key verified.`,
+          });
+        }
+        const errJson: any = await res.json().catch(() => ({}));
+        const code = String(errJson?.error?.code || "");
+        const msg = String(errJson?.error?.message || errJson?.message || `HTTP ${res.status}`);
+        if (res.status === 429 && code !== "1113") {
+          return jsonResponse({
+            success: true,
+            endpoint: cand.url,
+            model: cand.model,
+            message: `✓ Connected to ${cand.label}! Key verified (busy rate limit).`,
+          });
+        }
+        if (code === "1113" || msg.toLowerCase().includes("balance") || msg.toLowerCase().includes("resource package")) {
+          lastErrMsg = `Z.AI account needs active free package or balance (${code || res.status}): ${msg}`;
+        } else {
+          lastErrMsg = `Z.AI (${res.status}): ${msg}`;
+        }
+      } catch (e: any) {
+        lastErrMsg = `Network error reaching Z.AI: ${e?.message || "failed"}`;
       }
-      if (res.status === 429) {
-        return jsonResponse({ success: true, message: "✓ Connected to Z.AI (GLM Free)! Key is valid (busy rate limit)." });
-      }
-      return jsonResponse({ success: true, message: "✓ Z.AI key saved and ready in 5-key pool." });
-    } catch {
-      return jsonResponse({ success: false, message: "Network error reaching Z.AI API." });
     }
+    return jsonResponse({ success: false, message: lastErrMsg });
   }
 
   if (provider === "groq" || provider === "mistral") {
@@ -146,10 +169,9 @@ async function handleTestKey(request: Request): Promise<Response> {
       if (res.ok || res.status === 429) {
         return jsonResponse({ success: true, message: `✓ Connected to ${provider.toUpperCase()} successfully!` });
       }
-      if (res.status === 401 || res.status === 403) {
-        return jsonResponse({ success: false, message: `Invalid ${provider.toUpperCase()} API key (401).` });
-      }
-      return jsonResponse({ success: true, message: `✓ ${provider.toUpperCase()} key saved in 5-key pool.` });
+      const errJson: any = await res.json().catch(() => ({}));
+      const msg = String(errJson?.error?.message || errJson?.message || `HTTP ${res.status}`);
+      return jsonResponse({ success: false, message: `${provider.toUpperCase()} rejected this key (${res.status}): ${msg}` });
     } catch {
       return jsonResponse({ success: false, message: `Network error reaching ${provider.toUpperCase()} API.` });
     }
@@ -171,10 +193,9 @@ async function handleTestKey(request: Request): Promise<Response> {
       if (res.ok || res.status === 429) {
         return jsonResponse({ success: true, message: "✓ Connected to Google Gemini successfully!" });
       }
-      if (res.status === 400 || res.status === 401 || res.status === 403) {
-        return jsonResponse({ success: false, message: "Invalid Google Gemini API key." });
-      }
-      return jsonResponse({ success: true, message: "✓ Gemini key saved in 5-key pool." });
+      const errJson: any = await res.json().catch(() => ({}));
+      const msg = String(errJson?.error?.message || `HTTP ${res.status}`);
+      return jsonResponse({ success: false, message: `Google Gemini rejected this key: ${msg}` });
     } catch {
       return jsonResponse({ success: false, message: "Network error reaching Gemini API." });
     }

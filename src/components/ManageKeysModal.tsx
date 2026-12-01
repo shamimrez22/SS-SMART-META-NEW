@@ -26,7 +26,7 @@ interface ManageKeysModalProps {
   setApiConfig: React.Dispatch<React.SetStateAction<ApiConfig>>;
   activeKey: { provider: keyof ApiConfig; index: number };
   setActiveKey: React.Dispatch<React.SetStateAction<{ provider: keyof ApiConfig; index: number }>>;
-  handleTestConnection: (provider: 'gemini' | 'groq' | 'mistral' | 'zai', index: number) => Promise<void>;
+  handleTestConnection: (provider: 'gemini' | 'groq' | 'mistral' | 'zai', index: number) => Promise<{ success: boolean; message?: string } | void>;
   apiStatus: Record<string, string>;
   showNotification: (msg: string, type: 'info' | 'error' | 'success') => void;
   storageKey: string;
@@ -51,11 +51,13 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
   const [isTestingInputKey, setIsTestingInputKey] = useState(false);
   const [inputKeyStatus, setInputKeyStatus] = useState<'idle' | 'connected' | 'failed'>('idle');
+  const [inlineBanner, setInlineBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
 
   useEffect(() => {
     if (isOpen && activeKey?.provider) {
       setSelectedProvider(activeKey.provider);
       setInputKeyStatus('idle');
+      setInlineBanner(null);
     }
   }, [isOpen, activeKey?.provider]);
 
@@ -114,22 +116,30 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
   const handleTestInputKey = async () => {
     const trimmed = newKeyInput.trim();
     if (!trimmed) {
+      setInlineBanner({ type: 'info', message: 'Please enter or paste an API key first to connect.' });
       showNotification('Please enter or paste an API key first to connect', 'info');
       return;
     }
     setIsTestingInputKey(true);
+    setInlineBanner({ type: 'info', message: `Testing ${selectedProvider.toUpperCase()} API connection...` });
     try {
       const res = await testApiConnection(selectedProvider, trimmed);
       if (res.success === false) {
         setInputKeyStatus('failed');
-        showNotification(res.message || `Invalid ${selectedProvider.toUpperCase()} API key.`, 'error');
+        const msg = res.message || `Invalid ${selectedProvider.toUpperCase()} API key.`;
+        setInlineBanner({ type: 'error', message: msg });
+        showNotification(msg, 'error');
       } else {
         setInputKeyStatus('connected');
-        showNotification(res.message || `✓ ${selectedProvider.toUpperCase()} Key Connected! Active in 5-key pool.`, 'success');
+        const msg = res.message || `✓ ${selectedProvider.toUpperCase()} Key Connected! Active in 5-key pool.`;
+        setInlineBanner({ type: 'success', message: msg });
+        showNotification(msg, 'success');
       }
     } catch (err: any) {
       setInputKeyStatus('failed');
-      showNotification(`Could not verify ${selectedProvider.toUpperCase()} key right now.`, 'error');
+      const msg = `Could not verify ${selectedProvider.toUpperCase()} key right now.`;
+      setInlineBanner({ type: 'error', message: msg });
+      showNotification(msg, 'error');
     } finally {
       setIsTestingInputKey(false);
     }
@@ -138,6 +148,7 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
   const handleAddKeyToNextSlot = () => {
     const trimmed = newKeyInput.trim();
     if (!trimmed) {
+      setInlineBanner({ type: 'error', message: 'Please enter a valid API key string.' });
       showNotification('Please enter a valid API key string', 'error');
       return;
     }
@@ -160,7 +171,9 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
     }
 
     setNewKeyInput('');
-    showNotification(`API Key added and activated in ${selectedProvider.toUpperCase()} Slot #${targetIndex + 1}!`, 'success');
+    const savedMsg = `✓ API Key saved & activated in ${selectedProvider.toUpperCase()} Slot #${targetIndex + 1}!`;
+    setInlineBanner({ type: 'success', message: savedMsg });
+    showNotification(savedMsg, 'success');
   };
 
   const handleUpdateKey = (index: number, val: string) => {
@@ -317,6 +330,25 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
 
         {/* Content Area */}
         <div className="flex-1 p-5 overflow-y-auto custom-scrollbar space-y-4">
+          {inlineBanner && (
+            <div
+              className={cn(
+                "px-3.5 py-2.5 rounded-lg border text-xs font-semibold flex items-center gap-2",
+                inlineBanner.type === 'success'
+                  ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                  : inlineBanner.type === 'error'
+                    ? "bg-rose-500/15 border-rose-500/40 text-rose-200"
+                    : "bg-cyan-500/15 border-cyan-500/40 text-cyan-200"
+              )}
+            >
+              {inlineBanner.type === 'success' ? (
+                <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+              ) : (
+                <AlertCircle size={15} className={inlineBanner.type === 'error' ? "text-rose-400 shrink-0" : "text-cyan-400 shrink-0"} />
+              )}
+              <span className="break-words">{inlineBanner.message}</span>
+            </div>
+          )}
           
           {/* Fast Add New Key Bar */}
           <div className="p-3.5 bg-[#0e1d30] border border-[#1e3452] rounded-lg shadow-inner flex flex-col gap-2">
@@ -478,7 +510,16 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
                   <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-auto">
                     <button
                       type="button"
-                      onClick={() => handleTestConnection(selectedProvider, idx)}
+                      onClick={async () => {
+                        setInlineBanner({ type: 'info', message: `Testing ${selectedProvider.toUpperCase()} Slot #${idx + 1}...` });
+                        const verify = await handleTestConnection(selectedProvider, idx);
+                        if (verify && typeof verify === 'object') {
+                          setInlineBanner({
+                            type: verify.success === false ? 'error' : 'success',
+                            message: verify.message || (verify.success === false ? `Slot #${idx + 1} connection failed.` : `✓ Slot #${idx + 1} connected!`)
+                          });
+                        }
+                      }}
                       disabled={!hasKey || status === 'testing'}
                       title="Test & Connect this key slot into the pool"
                       className={cn(
@@ -487,9 +528,11 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
                           ? "bg-slate-700 text-slate-300"
                           : status === 'connected'
                             ? "bg-emerald-600 hover:bg-emerald-500 text-white shadow-[0_0_8px_rgba(16,185,129,0.3)] border border-emerald-400/40"
-                            : hasKey
-                              ? "bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/40"
-                              : "bg-[#132742] text-slate-400 border border-[#233d60]"
+                            : status === 'failed'
+                              ? "bg-rose-600 hover:bg-rose-500 text-white border border-rose-400/40"
+                              : hasKey
+                                ? "bg-cyan-600 hover:bg-cyan-500 text-white border border-cyan-400/40"
+                                : "bg-[#132742] text-slate-400 border border-[#233d60]"
                       )}
                     >
                       {status === 'testing' ? (
@@ -501,6 +544,11 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
                         <>
                           <CheckCircle2 size={12} className="text-white" />
                           <span>CONNECTED</span>
+                        </>
+                      ) : status === 'failed' ? (
+                        <>
+                          <AlertCircle size={12} className="text-white" />
+                          <span>FAILED</span>
                         </>
                       ) : (
                         <>

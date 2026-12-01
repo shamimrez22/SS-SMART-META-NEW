@@ -2,6 +2,12 @@ import UTIF from "utif";
 import { sanitizeStockTitle, sanitizeStockKeywords } from "./marketplaceSanitizer";
 
 const ZAI_KEY_REGEX = /^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i;
+const ZAI_ENDPOINTS = [
+  "https://api.z.ai/api/paas/v4/chat/completions",
+  "https://api.z.ai/api/coding/paas/v4/chat/completions",
+  "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+];
+const zaiEndpointCache = new Map<string, string>();
 const providerKeyCursors: Record<'groq' | 'mistral' | 'zai', number> = {
   groq: 0,
   mistral: 0,
@@ -34,6 +40,9 @@ export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral' 
         return { success: false, message: data.message || `Invalid ${PROVIDER_LABELS[provider]} API key.` };
       }
       if (data.success === true) {
+        if (provider === 'zai' && typeof data.endpoint === 'string' && ZAI_ENDPOINTS.includes(data.endpoint)) {
+          zaiEndpointCache.set(cleanKey, data.endpoint);
+        }
         return { success: true, message: data.message || `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
       }
     }
@@ -1863,10 +1872,10 @@ async function generateWithOpenAICompatible(
   previewUrl?: string,
   signal?: AbortSignal
 ) {
-  const url = provider === 'groq'
+  const defaultUrl = provider === 'groq'
     ? "https://api.groq.com/openai/v1/chat/completions"
     : provider === 'zai'
-      ? "https://api.z.ai/api/paas/v4/chat/completions"
+      ? (zaiEndpointCache.get(apiKey) || "https://api.z.ai/api/paas/v4/chat/completions")
       : "https://api.mistral.ai/v1/chat/completions";
   
   const ext = file?.name.split('.').pop()?.toLowerCase() || '';
@@ -1960,14 +1969,14 @@ async function generateWithOpenAICompatible(
     return payload;
   };
 
-  const sendProxyRequest = async (payload: Record<string, any>, reqSignal: AbortSignal) => {
+  const sendProxyRequest = async (targetUrl: string, payload: Record<string, any>, reqSignal: AbortSignal) => {
     let response = await fetch("/api/ai-proxy", {
       method: "POST",
       headers: {
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        url,
+        url: targetUrl,
         apiKey,
         body: payload
       }),
@@ -1977,7 +1986,7 @@ async function generateWithOpenAICompatible(
     const proxyCt = response.headers.get('content-type') || '';
     if (response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
       // Static host without Express /api/ai-proxy: call provider directly with user's BYOK key
-      response = await fetch(url, {
+      response = await fetch(targetUrl, {
         method: "POST",
         headers: {
           "Authorization": `Bearer ${apiKey}`,
@@ -1991,9 +2000,9 @@ async function generateWithOpenAICompatible(
   };
 
   try {
-    // Keep per-3P-key timeout bounded at 24s so failover completes well inside batch limit
+    // Keep per-3P-key timeout bounded at 28s so failover completes well inside batch limit
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 24000);
+    const timeoutId = setTimeout(() => controller.abort(), 28000);
     const onParentAbort = () => controller.abort();
     if (signal) {
       if (signal.aborted) {
@@ -2004,29 +2013,60 @@ async function generateWithOpenAICompatible(
     }
 
     try {
-      let response = await sendProxyRequest(buildRequestBody(model, Boolean(imageData), provider === 'zai'), controller.signal);
+      let activeUrl = defaultUrl;
+      let response = await sendProxyRequest(activeUrl, buildRequestBody(model, Boolean(imageData), provider === 'zai'), controller.signal);
 
-      // Graceful vision-to-text / parameter fallback within the SAME selected provider (never cross-provider!)
-      if (response.status === 400 || response.status === 404) {
-        if (provider === 'zai') {
+      // If Z.AI rejects on the first endpoint (401/403/404/429 balance), try the remaining official Z.AI/BigModel endpoints
+      if (provider === 'zai' && !response.ok && [400, 401, 403, 404, 429].includes(response.status)) {
+        const altUrls = ZAI_ENDPOINTS.filter(u => u !== activeUrl);
+        // First retry without thinking param or with free glm-4.5-flash / glm-4.7-flash on same endpoint if 400/404
+        if (response.status === 400 || response.status === 404) {
           const retryModel = imageData ? "glm-4.6v-flash" : "glm-4.5-flash";
-          response = await sendProxyRequest(buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
+          response = await sendProxyRequest(activeUrl, buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
           if (!response.ok && imageData) {
-            response = await sendProxyRequest(buildRequestBody("glm-4.5-flash", false, false), controller.signal);
+            response = await sendProxyRequest(activeUrl, buildRequestBody("glm-4.5-flash", false, false), controller.signal);
           }
-        } else if (provider === 'groq' && imageData) {
-          response = await sendProxyRequest(buildRequestBody("llama-3.3-70b-versatile", false, false), controller.signal);
-        } else if (provider === 'mistral' && imageData) {
-          response = await sendProxyRequest(buildRequestBody("mistral-small-latest", false, false), controller.signal);
+          if (!response.ok) {
+            response = await sendProxyRequest(activeUrl, buildRequestBody("glm-4.7-flash", false, false), controller.signal);
+          }
         }
+        // Try alternate official Z.AI endpoints if still failing
+        if (!response.ok) {
+          for (const altUrl of altUrls) {
+            const altRes = await sendProxyRequest(altUrl, buildRequestBody(imageData ? "glm-4.6v-flash" : "glm-4.5-flash", Boolean(imageData), false), controller.signal);
+            if (altRes.ok) {
+              activeUrl = altUrl;
+              response = altRes;
+              break;
+            }
+            if (imageData && (altRes.status === 400 || altRes.status === 404)) {
+              const altTextRes = await sendProxyRequest(altUrl, buildRequestBody("glm-4.5-flash", false, false), controller.signal);
+              if (altTextRes.ok) {
+                activeUrl = altUrl;
+                response = altTextRes;
+                break;
+              }
+            }
+          }
+        }
+      } else if (response.status === 400 || response.status === 404) {
+        if (provider === 'groq' && imageData) {
+          response = await sendProxyRequest(activeUrl, buildRequestBody("llama-3.3-70b-versatile", false, false), controller.signal);
+        } else if (provider === 'mistral' && imageData) {
+          response = await sendProxyRequest(activeUrl, buildRequestBody("mistral-small-latest", false, false), controller.signal);
+        }
+      }
+
+      if (provider === 'zai' && response.ok) {
+        zaiEndpointCache.set(apiKey, activeUrl);
       }
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
         const msg = errorData.error?.message || errorData.message || `API Error (${response.status})`;
         
-        if (response.status === 429) throw new Error(`${PROVIDER_LABELS[provider]} Rate Limit: Too many requests. Please wait or add more keys.`);
-        if (response.status === 401 || response.status === 403) throw new Error(`${PROVIDER_LABELS[provider]} Error: Invalid or unauthorized API Key.`);
+        if (response.status === 429) throw new Error(`${PROVIDER_LABELS[provider]} Rate Limit: ${msg}`);
+        if (response.status === 401 || response.status === 403) throw new Error(`${PROVIDER_LABELS[provider]} Error: Invalid or unauthorized API Key (${msg}).`);
         
         throw new Error(`${PROVIDER_LABELS[provider]}: ${msg}`);
       }
