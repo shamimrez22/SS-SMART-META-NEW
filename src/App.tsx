@@ -1411,15 +1411,20 @@ export default function App() {
     message: ''
   });
 
-  // Auto-dismiss completed embed popup cleanly after 2.5 seconds only when files were written in-place to disk
+  // Auto-dismiss completed embed popup cleanly after 2.5 seconds only when all saved files were also renamed on disk
   useEffect(() => {
-    if (embedPopup.isOpen && embedPopup.status === 'completed' && embedPopup.inPlaceCount > 0) {
+    if (
+      embedPopup.isOpen &&
+      embedPopup.status === 'completed' &&
+      embedPopup.inPlaceCount > 0 &&
+      (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
+    ) {
       const timer = setTimeout(() => {
         setEmbedPopup(prev => ({ ...prev, isOpen: false }));
       }, 2500);
       return () => clearTimeout(timer);
     }
-  }, [embedPopup.isOpen, embedPopup.status, embedPopup.inPlaceCount]);
+  }, [embedPopup.isOpen, embedPopup.status, embedPopup.inPlaceCount, embedPopup.renamedDiskCount]);
 
   const verifyHandlePermission = async (handle: any): Promise<boolean> => {
     if (!handle) return false;
@@ -1837,9 +1842,10 @@ export default function App() {
                 handlesMap[fileObj.name.toLowerCase()] = entry;
                 const cleanKey = fileObj.name.toLowerCase().trim();
                 filesByNameMap.set(cleanKey, { file: fileObj, handle: entry, parentDir: currentDir });
+                const extOnly = cleanKey.includes('.') ? cleanKey.split('.').pop() : '';
                 const noExtKey = cleanKey.replace(/\.[^/.]+$/, '');
-                if (noExtKey) {
-                  filesByNameMap.set(noExtKey, { file: fileObj, handle: entry, parentDir: currentDir });
+                if (noExtKey && extOnly) {
+                  filesByNameMap.set(`${noExtKey}::${extOnly}`, { file: fileObj, handle: entry, parentDir: currentDir });
                 }
               } catch (fErr) {
                 console.warn("Could not read file entry:", entry.name, fErr);
@@ -1872,17 +1878,18 @@ export default function App() {
       let matchedExistingCount = 0;
       if (existingWorkspace.length > 0) {
         for (const ex of existingWorkspace) {
+          const exExt = (ex.fileType || (ex.originalFilename || ex.filename || '').split('.').pop() || '').toLowerCase().trim();
           const rawCands = [
             ex.originalFilename,
             (ex as any).initialDiskFilename,
             (ex as any).currentDiskFilename,
             ex.filename
           ].filter(Boolean).map(s => String(s).toLowerCase().trim());
-          const candsWithNoExt = [
+          const candsWithExtSafe = [
             ...rawCands,
-            ...rawCands.map(c => c.replace(/\.[^/.]+$/, ''))
+            ...(exExt ? rawCands.map(c => `${c.replace(/\.[^/.]+$/, '')}::${exExt}`) : [])
           ];
-          if (candsWithNoExt.some(c => filesByNameMap.has(c))) {
+          if (candsWithExtSafe.some(c => filesByNameMap.has(c))) {
             matchedExistingCount++;
           }
         }
@@ -1891,19 +1898,20 @@ export default function App() {
       if (matchedExistingCount > 0) {
         const updatedObjs: Record<string, File> = { ...fileObjectsRef.current };
         const mergedFiles = existingWorkspace.map(ex => {
+          const exExt = (ex.fileType || (ex.originalFilename || ex.filename || '').split('.').pop() || '').toLowerCase().trim();
           const rawCands = [
             ex.originalFilename,
             (ex as any).initialDiskFilename,
             (ex as any).currentDiskFilename,
             ex.filename
           ].filter(Boolean).map(s => String(s).toLowerCase().trim());
-          const candsWithNoExt = [
+          const candsWithExtSafe = [
             ...rawCands,
-            ...rawCands.map(c => c.replace(/\.[^/.]+$/, ''))
+            ...(exExt ? rawCands.map(c => `${c.replace(/\.[^/.]+$/, '')}::${exExt}`) : [])
           ];
 
           let foundMatch: { file: File; handle: any; parentDir: any } | undefined;
-          for (const c of candsWithNoExt) {
+          for (const c of candsWithExtSafe) {
             if (filesByNameMap.has(c)) {
               foundMatch = filesByNameMap.get(c);
               break;
@@ -2260,6 +2268,7 @@ export default function App() {
     companionFilename?: string;
     companionId?: string | null;
     companionWrittenInPlace?: boolean;
+    companionRenamedOnDisk?: boolean;
     filename: string; 
     title?: string; 
     description?: string; 
@@ -2418,14 +2427,20 @@ export default function App() {
       let companionJpgFilenameResult: string | undefined = undefined;
       let companionWorkspaceId: string | null = null;
       let companionWrittenOnDisk = false;
+      let companionRenamedOnDisk = false;
 
-      // Helper: Verify the exact immediate parent directory and on-disk filename of a file handle
-      // so we NEVER write a duplicate copy into a wrong folder or parent folder!
+      // Helper: Verify the exact immediate parent directory, on-disk filename, and directory-scoped child handle
+      // Works across showDirectoryPicker, IndexedDB persisted folders, subdirectories, AND showOpenFilePicker handles!
+      // NEVER returns an unverified folder so we NEVER create a duplicate file in the wrong directory!
       const resolveVerifiedParentDir = async (
         candidateDir: any,
         handle: any,
-        fallbackDiskName: string
-      ): Promise<{ parentDir: any | null; diskName: string }> => {
+        fallbackDiskName: string,
+        referenceFile?: File | null
+      ): Promise<{ parentDir: any | null; diskName: string; dirFileHandle: any | null }> => {
+        const checkName = handle?.name || fallbackDiskName;
+
+        // 1. Fast path: handle originated inside candidateDir (or nested subfolder)
         if (candidateDir && handle && typeof candidateDir.resolve === 'function') {
           try {
             const relParts: string[] | null = await candidateDir.resolve(handle);
@@ -2434,26 +2449,99 @@ export default function App() {
               for (let p = 0; p < relParts.length - 1; p++) {
                 dirCursor = await dirCursor.getDirectoryHandle(relParts[p]);
               }
-              return { parentDir: dirCursor, diskName: relParts[relParts.length - 1] };
+              const exactName = relParts[relParts.length - 1];
+              let childHandle = handle;
+              try {
+                childHandle = await dirCursor.getFileHandle(exactName);
+              } catch {}
+              return { parentDir: dirCursor, diskName: exactName, dirFileHandle: childHandle };
             }
-            // handle is NOT inside candidateDir (e.g. picked from another folder via showOpenFilePicker)
-            return { parentDir: null, diskName: handle.name || fallbackDiskName };
           } catch {}
         }
-        if (candidateDir && typeof candidateDir.getFileHandle === 'function') {
-          const checkName = handle?.name || fallbackDiskName;
-          if (checkName) {
+
+        // 2. Cross-picker / IndexedDB verified lookup:
+        // In Chrome, dirHandle.resolve(fileHandleFromOpenFilePicker) returns null even for the EXACT same folder!
+        // Search candidateDir (root + up to 3 subfolder levels) and verify identity via isSameEntry() or size+lastModified.
+        if (candidateDir && checkName && typeof candidateDir.getFileHandle === 'function') {
+          let refSize: number | null = referenceFile && referenceFile.size > 0 ? referenceFile.size : null;
+          let refMtime: number | null = referenceFile && referenceFile.lastModified ? referenceFile.lastModified : null;
+          if ((refSize === null || refMtime === null) && handle && typeof handle.getFile === 'function') {
             try {
-              await candidateDir.getFileHandle(checkName);
-              return { parentDir: candidateDir, diskName: checkName };
+              const hf = await handle.getFile();
+              if (hf) {
+                refSize = hf.size;
+                refMtime = hf.lastModified;
+              }
             } catch {}
           }
+
+          const verifyEntryMatch = async (foundHandle: any): Promise<boolean> => {
+            if (!handle) return true;
+            if (typeof foundHandle.isSameEntry === 'function') {
+              try {
+                if (await foundHandle.isSameEntry(handle)) return true;
+              } catch {}
+            }
+            if (refSize !== null && typeof foundHandle.getFile === 'function') {
+              try {
+                const candidateFile = await foundHandle.getFile();
+                if (candidateFile && candidateFile.size === refSize) {
+                  if (refMtime === null || Math.abs(candidateFile.lastModified - refMtime) <= 5000) {
+                    return true;
+                  }
+                }
+              } catch {}
+            }
+            return false;
+          };
+
+          const searchDirRecursive = async (
+            dirCursor: any,
+            depth: number
+          ): Promise<{ parentDir: any; diskName: string; dirFileHandle: any } | null> => {
+            if (depth > 3) return null;
+            // Direct exact-name lookup first (O(1))
+            try {
+              const exactFh = await dirCursor.getFileHandle(checkName);
+              if (exactFh && (await verifyEntryMatch(exactFh))) {
+                return { parentDir: dirCursor, diskName: exactFh.name || checkName, dirFileHandle: exactFh };
+              }
+            } catch {}
+
+            // Case-insensitive scan + subfolder recursion
+            if (typeof dirCursor.values === 'function') {
+              const targetLower = checkName.toLowerCase();
+              const subDirs: any[] = [];
+              try {
+                for await (const entry of dirCursor.values()) {
+                  if (entry.kind === 'file') {
+                    if ((entry.name || '').toLowerCase() === targetLower) {
+                      if (await verifyEntryMatch(entry)) {
+                        return { parentDir: dirCursor, diskName: entry.name || checkName, dirFileHandle: entry };
+                      }
+                    }
+                  } else if (entry.kind === 'directory' && depth < 3 && !(entry.name || '').startsWith('.')) {
+                    subDirs.push(entry);
+                  }
+                }
+              } catch {}
+              for (const sd of subDirs) {
+                const nested = await searchDirRecursive(sd, depth + 1);
+                if (nested) return nested;
+              }
+            }
+            return null;
+          };
+
+          const verified = await searchDirRecursive(candidateDir, 0);
+          if (verified) return verified;
         }
-        return { parentDir: null, diskName: handle?.name || fallbackDiskName };
+
+        return { parentDir: null, diskName: checkName || fallbackDiskName, dirFileHandle: null };
       };
 
-      // Helper: Zero-Duplicate Main-File Write + Optional Rename on Disk
-      // Guarantees the main file itself is updated in-place and NEVER leaves both old + new files behind!
+      // Helper: Zero-Duplicate Main-File Write + Reliable In-Place Rename on Disk
+      // Guarantees the main file itself is updated & renamed cleanly and NEVER leaves both old + new files behind!
       const writeAndRenameZeroDuplicate = async (params: {
         blob: Blob;
         handle: any;
@@ -2461,14 +2549,28 @@ export default function App() {
         currentName: string;
         desiredName: string;
         shouldRename: boolean;
-      }): Promise<{ written: boolean; renamed: boolean; finalHandle: any; finalName: string }> => {
-        const { blob, candidateDir, currentName, desiredName, shouldRename } = params;
-        let handle = params.handle;
-        const { parentDir, diskName } = await resolveVerifiedParentDir(candidateDir, handle, currentName);
-        const actualOldName = diskName || currentName;
-        const wantRename = Boolean(shouldRename && desiredName && actualOldName && desiredName.toLowerCase() !== actualOldName.toLowerCase());
+        referenceFile?: File | null;
+      }): Promise<{ written: boolean; renamed: boolean; finalHandle: any; finalName: string; verifiedParentDir: any | null }> => {
+        const { blob, candidateDir, currentName, desiredName, shouldRename, referenceFile } = params;
+        const handle = params.handle;
 
-        // Ensure readwrite permission on handle and verified parentDir
+        // CRITICAL WINDOWS NTFS UNLOCK:
+        // Materialize embedded bytes into pure RAM Uint8Array BEFORE touching disk so Chromium holds ZERO open read lock
+        // on the original file (disk-backed File slices otherwise cause move() and removeEntry() to fail on Windows!).
+        const rawBytes = new Uint8Array(await blob.arrayBuffer());
+
+        const { parentDir, diskName, dirFileHandle } = await resolveVerifiedParentDir(
+          candidateDir,
+          handle,
+          currentName,
+          referenceFile
+        );
+        const actualOldName = diskName || currentName;
+        const exactSameName = Boolean(desiredName && actualOldName && desiredName === actualOldName);
+        const caseInsensitiveSame = Boolean(desiredName && actualOldName && desiredName.toLowerCase() === actualOldName.toLowerCase());
+        const wantRename = Boolean(shouldRename && desiredName && actualOldName && !caseInsensitiveSame);
+
+        // Ensure readwrite permission on verified parentDir, dirFileHandle, and handle
         const ensureRW = async (h: any) => {
           if (!h || typeof h.queryPermission !== 'function') return;
           try {
@@ -2478,64 +2580,90 @@ export default function App() {
             }
           } catch {}
         };
-        await ensureRW(handle);
         await ensureRW(parentDir);
+        await ensureRW(dirFileHandle);
+        await ensureRW(handle);
 
-        // PATH 1: No rename needed (or autoSyncFilenameWithTitle disabled) -> overwrite main file directly in-place
+        const activeHandle = dirFileHandle || handle;
+
+        // PATH 1: No rename needed (already has desired filename, or autoSyncFilenameWithTitle disabled)
         if (!wantRename) {
-          let targetHandle = handle;
+          let targetHandle = activeHandle;
           if (!targetHandle && parentDir && typeof parentDir.getFileHandle === 'function') {
             try {
               targetHandle = await parentDir.getFileHandle(actualOldName);
             } catch {}
           }
+          // If only casing differs (e.g. "sunset.jpg" -> "Sunset.jpg"), try atomic move first
+          if (shouldRename && !exactSameName && targetHandle && typeof (targetHandle as any).move === 'function') {
+            try {
+              if (parentDir) {
+                await (targetHandle as any).move(parentDir, desiredName);
+              } else {
+                await (targetHandle as any).move(desiredName);
+              }
+            } catch {}
+          }
           if (targetHandle && typeof targetHandle.createWritable === 'function') {
             try {
               const w = await targetHandle.createWritable({ keepExistingData: false });
-              await w.write(blob);
+              await w.write(rawBytes);
               await w.close();
-              return { written: true, renamed: true, finalHandle: targetHandle, finalName: actualOldName };
+              const resolvedName = targetHandle.name || (shouldRename && desiredName ? desiredName : actualOldName);
+              return { written: true, renamed: true, finalHandle: targetHandle, finalName: resolvedName, verifiedParentDir: parentDir };
             } catch (wErr) {
               console.warn("Direct in-place overwrite warning:", wErr);
             }
           }
-          return { written: false, renamed: false, finalHandle: handle, finalName: actualOldName };
+          return { written: false, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
         }
 
         // PATH 2: Rename wanted -> First try atomic FileSystemFileHandle.move() BEFORE writing (0 extra files!)
-        if (handle && typeof (handle as any).move === 'function') {
+        // Try directory-scoped child handle first (most reliable in Chrome), then original handle
+        const moveCandidates = Array.from(new Set([dirFileHandle, handle].filter(Boolean)));
+        for (const mh of moveCandidates) {
+          if (typeof (mh as any).move !== 'function') continue;
           let movedAtomically = false;
           try {
             if (parentDir) {
-              await (handle as any).move(parentDir, desiredName);
+              await (mh as any).move(parentDir, desiredName);
             } else {
-              await (handle as any).move(desiredName);
+              await (mh as any).move(desiredName);
             }
             movedAtomically = true;
           } catch {
             try {
-              await (handle as any).move(desiredName);
+              await (mh as any).move(desiredName);
               movedAtomically = true;
             } catch {}
           }
-          if (movedAtomically && typeof handle.createWritable === 'function') {
-            try {
-              const w = await handle.createWritable({ keepExistingData: false });
-              await w.write(blob);
-              await w.close();
-              return { written: true, renamed: true, finalHandle: handle, finalName: desiredName };
-            } catch (moveWriteErr) {
-              console.warn("Post-move write warning:", moveWriteErr);
+
+          if (movedAtomically) {
+            // Confirm new name exists and write embedded RAM bytes directly into the moved handle
+            let writableHandle = mh;
+            if (parentDir && typeof parentDir.getFileHandle === 'function') {
+              try {
+                writableHandle = await parentDir.getFileHandle(desiredName);
+              } catch {}
+            }
+            if (writableHandle && typeof writableHandle.createWritable === 'function') {
+              try {
+                const w = await writableHandle.createWritable({ keepExistingData: false });
+                await w.write(rawBytes);
+                await w.close();
+                return { written: true, renamed: true, finalHandle: writableHandle, finalName: desiredName, verifiedParentDir: parentDir };
+              } catch (moveWriteErr) {
+                console.warn("Post-move write warning:", moveWriteErr);
+              }
             }
           }
         }
 
-        // PATH 3: Verified parent directory replace-in-place WITHOUT pre-writing/locking the old file first!
+        // PATH 3: Verified parent directory replace-in-place using pure RAM bytes (ZERO lock on actualOldName!)
         // If deleting the old file fails for any reason, immediately roll back the new file and update the original file in-place so 0 duplicates ever remain!
         if (parentDir && typeof parentDir.getFileHandle === 'function') {
           let createdNewFile = false;
           try {
-            // Check if desiredName already existed before we touch it
             let desiredAlreadyExisted = false;
             try {
               await parentDir.getFileHandle(desiredName);
@@ -2545,25 +2673,28 @@ export default function App() {
             const newHandle = await parentDir.getFileHandle(desiredName, { create: true });
             if (newHandle && typeof newHandle.createWritable === 'function') {
               const w = await newHandle.createWritable({ keepExistingData: false });
-              await w.write(blob);
+              await w.write(rawBytes);
               await w.close();
               createdNewFile = !desiredAlreadyExisted;
 
-              // Delete the old file cleanly (with retries & handle.remove fallback)
+              // Delete the old file cleanly (with retries across parentDir.removeEntry + handle.remove)
               let oldRemoved = false;
-              for (let attempt = 0; attempt < 8; attempt++) {
+              for (let attempt = 0; attempt < 10; attempt++) {
                 try {
                   await parentDir.removeEntry(actualOldName);
                   oldRemoved = true;
                   break;
                 } catch {
-                  if (handle && typeof (handle as any).remove === 'function') {
-                    try {
-                      await (handle as any).remove();
-                      oldRemoved = true;
-                      break;
-                    } catch {}
+                  for (const rmH of moveCandidates) {
+                    if (typeof (rmH as any).remove === 'function') {
+                      try {
+                        await (rmH as any).remove();
+                        oldRemoved = true;
+                        break;
+                      } catch {}
+                    }
                   }
+                  if (oldRemoved) break;
                   await new Promise(r => setTimeout(r, 120));
                 }
               }
@@ -2579,7 +2710,7 @@ export default function App() {
               }
 
               if (oldRemoved) {
-                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName };
+                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName, verifiedParentDir: parentDir };
               }
 
               // ROLLBACK: OS refused to remove the old file -> delete the newly created copy immediately so NEVER 2 copies!
@@ -2599,19 +2730,19 @@ export default function App() {
           }
         }
 
-        // PATH 4: Standalone file handle (or OS blocked delete) -> Embed metadata directly into the ORIGINAL main file (0 duplicates!)
-        if (handle && typeof handle.createWritable === 'function') {
+        // PATH 4: Standalone file handle without folder permission -> Embed metadata directly into the ORIGINAL main file (0 duplicates!)
+        if (activeHandle && typeof activeHandle.createWritable === 'function') {
           try {
-            const w = await handle.createWritable({ keepExistingData: false });
-            await w.write(blob);
+            const w = await activeHandle.createWritable({ keepExistingData: false });
+            await w.write(rawBytes);
             await w.close();
-            return { written: true, renamed: false, finalHandle: handle, finalName: actualOldName };
+            return { written: true, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
           } catch (directErr) {
             console.warn("Direct main-file write warning:", directErr);
           }
         }
 
-        return { written: false, renamed: false, finalHandle: handle, finalName: actualOldName };
+        return { written: false, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
       };
 
       // Only write to disk if we have valid non-empty embedded file bytes
@@ -2626,7 +2757,8 @@ export default function App() {
           candidateDir: targetDir,
           currentName: currentDiskName,
           desiredName: desiredDiskFilename,
-          shouldRename: allowRename
+          shouldRename: allowRename,
+          referenceFile: actualFile
         });
 
         writtenInPlace = mainWriteRes.written;
@@ -2635,6 +2767,9 @@ export default function App() {
           origHandle = mainWriteRes.finalHandle;
           fileMetadata.handle = mainWriteRes.finalHandle;
           fileHandlesRef.current[id] = mainWriteRes.finalHandle;
+        }
+        if (mainWriteRes.verifiedParentDir) {
+          (fileMetadata as any).parentDirHandle = mainWriteRes.verifiedParentDir;
         }
         if (mainWriteRes.written) {
           targetFilename = mainWriteRes.finalName;
@@ -2715,16 +2850,19 @@ export default function App() {
               const compRes = await writeAndRenameZeroDuplicate({
                 blob: embeddedCompJpg,
                 handle: compHandle,
-                candidateDir: compDir,
+                candidateDir: mainWriteRes.verifiedParentDir || compDir,
                 currentName: compOriginalName,
                 desiredName: allowRename ? targetJpgFilename : compOriginalName,
-                shouldRename: allowRename
+                shouldRename: allowRename,
+                referenceFile: compFile
               });
 
               const finalCompName = compRes.written ? compRes.finalName : (allowRename ? targetJpgFilename : compOriginalName);
               companionJpgFilenameResult = finalCompName;
               const compWritten = compRes.written;
+              companionRenamedOnDisk = compRes.renamed;
               if (compRes.finalHandle) compHandle = compRes.finalHandle;
+              if (compRes.verifiedParentDir) compDir = compRes.verifiedParentDir;
 
               // Sync companion JPG row in workspace table if it was also loaded
               if (compWorkspaceItem) {
@@ -2824,6 +2962,7 @@ export default function App() {
         companionFilename: companionJpgFilenameResult,
         companionId: companionWorkspaceId,
         companionWrittenInPlace: companionWrittenOnDisk,
+        companionRenamedOnDisk,
         filename: targetFilename,
         title: titleVal,
         description: descVal,
@@ -3378,7 +3517,7 @@ export default function App() {
             }
 
             // Auto Embed & in-place disk write immediately when Auto Embed is enabled OR direct disk handle is connected
-            const currentDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+            const currentDir = (fileMetadata as any).parentDirHandle || (actualFile as any)?.parentDirHandle || directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
             const hasDirectDiskHandle = Boolean(currentDir || fileMetadata.handle || fileHandlesRef.current[fileMetadata.id]);
             if (genOptionsRef.current.autoEmbed || hasDirectDiskHandle) {
               try {
@@ -4059,9 +4198,9 @@ export default function App() {
     let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(candidateFiles);
     let anyFileHandle = getAnyFileHandle(candidateFiles);
 
-    // If no handle in memory yet (e.g. after reload or NEW TAB sync), check IndexedDB for the last connected folder handle FIRST
-    // so we can re-use it without ever opening the OS Folder Location picker again!
-    if (!activeDir && !anyFileHandle && !isInIframeSafe()) {
+    // Always check IndexedDB for the last connected folder handle whenever activeDir is missing
+    // (EVEN IF files were uploaded via SELECT FILE or Drag-Drop!), so disk renaming works silently with zero extra picker!
+    if (!activeDir && !isInIframeSafe()) {
       const persistedDir = await loadDirHandleFromIdb();
       if (persistedDir) {
         try {
@@ -4073,21 +4212,48 @@ export default function App() {
             ok = (await persistedDir.requestPermission({ mode: 'readwrite' })) === 'granted';
           }
           if (ok) {
-            // Verify at least one candidate file exists in this persisted folder
-            let foundMatchInPersisted = false;
-            for (const cf of candidateFiles.slice(0, 5)) {
-              const tryNames = [cf.originalFilename, (cf as any).initialDiskFilename, (cf as any).currentDiskFilename, cf.filename].filter(Boolean) as string[];
-              for (const nm of tryNames) {
+            const checkMatchInDir = async (dirCursor: any, namesSet: Set<string>, depth: number): Promise<boolean> => {
+              if (depth > 2) return false;
+              for (const nm of namesSet) {
                 try {
-                  const fh = await persistedDir.getFileHandle(nm);
-                  if (fh) {
-                    foundMatchInPersisted = true;
-                    break;
-                  }
+                  const fh = await dirCursor.getFileHandle(nm);
+                  if (fh) return true;
                 } catch {}
               }
-              if (foundMatchInPersisted) break;
+              if (typeof dirCursor.values === 'function') {
+                const subDirs: any[] = [];
+                try {
+                  for await (const entry of dirCursor.values()) {
+                    if (entry.kind === 'file') {
+                      if (namesSet.has((entry.name || '').toLowerCase())) return true;
+                    } else if (entry.kind === 'directory' && depth < 2 && !(entry.name || '').startsWith('.')) {
+                      subDirs.push(entry);
+                    }
+                  }
+                } catch {}
+                for (const sd of subDirs) {
+                  if (await checkMatchInDir(sd, namesSet, depth + 1)) return true;
+                }
+              }
+              return false;
+            };
+
+            const candidateNamesSet = new Set<string>();
+            for (const cf of candidateFiles.slice(0, 8)) {
+              const tryNames = [
+                cf.handle?.name,
+                cf.originalFilename,
+                (cf as any).initialDiskFilename,
+                (cf as any).currentDiskFilename,
+                cf.filename
+              ].filter(Boolean) as string[];
+              for (const nm of tryNames) {
+                candidateNamesSet.add(nm);
+                candidateNamesSet.add(nm.toLowerCase());
+              }
             }
+
+            const foundMatchInPersisted = candidateNamesSet.size > 0 && (await checkMatchInDir(persistedDir, candidateNamesSet, 0));
             if (foundMatchInPersisted) {
               activeDir = persistedDir;
               directoryHandleRef.current = persistedDir;
@@ -4189,6 +4355,9 @@ export default function App() {
         if (res.companionWrittenInPlace) {
           inPlaceCount++;
         }
+        if (res.companionRenamedOnDisk) {
+          renamedDiskCount++;
+        }
       }
       if (res && res.companionBlob && res.companionFilename) {
         pushUniqueBlob({ id: `${file.id}_comp_jpg`, filename: res.companionFilename, blob: res.companionBlob });
@@ -4268,26 +4437,36 @@ export default function App() {
       }
     }
 
+    const allSavedAndRenamed = inPlaceCount > 0 && renamedDiskCount >= inPlaceCount;
+    const savedButNeedsFolderRename = inPlaceCount > 0 && renamedDiskCount < inPlaceCount && settings.autoSyncFilenameWithTitle !== false;
+
     setEmbedPopup(prev => ({
       ...prev,
       current: candidateFiles.length,
       status: 'completed',
       inPlaceCount,
       renamedDiskCount,
-      message: inPlaceCount > 0
+      message: allSavedAndRenamed
         ? `Successfully embedded metadata & renamed ${inPlaceCount} main file(s) directly on disk!`
-        : (isInIframeSafe()
-            ? 'মেইন ফাইলে সরাসরি Embed করতে নতুন ট্যাবে (NEW TAB) ওপেন করুন।'
-            : 'মেইন ফাইলে সরাসরি Embed করতে নিচের বাটনে ক্লিক করে ফোল্ডার বা ফাইল পারমিশন দিন।'),
+        : savedButNeedsFolderRename
+          ? `মূল ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে (${inPlaceCount}টি), তবে Chrome-এ ফাইলের নাম (Filename) পরিবর্তন করতে একবার ফোল্ডার কানেক্ট করুন।`
+          : (isInIframeSafe()
+              ? 'মেইন ফাইলে সরাসরি Embed করতে নতুন ট্যাবে (NEW TAB) ওপেন করুন।'
+              : 'মেইন ফাইলে সরাসরি Embed করতে নিচের বাটনে ক্লিক করে ফোল্ডার বা ফাইল পারমিশন দিন।'),
     }));
 
-    if (inPlaceCount > 0) {
+    if (allSavedAndRenamed) {
       setTimeout(() => {
         setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
       }, 2200);
       showNotification(
-        `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে সরাসরি মেটাডাটা ও রিনেম সেভ সম্পন্ন হয়েছে!`, 
+        `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা ও ফাইল রিনেম দুটোই সম্পন্ন হয়েছে!`,
         'success'
+      );
+    } else if (savedButNeedsFolderRename) {
+      showNotification(
+        `✓ ${inPlaceCount}টি ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে। ফাইলের নাম (Filename) সরাসরি পরিবর্তন করতে পপআপ থেকে ১ বার ফোল্ডার সিলেক্ট করুন।`,
+        'info'
       );
     }
     // NEVER auto-download a .ZIP file! When inPlaceCount === 0, embedPopup shows direct main-file disk write actions only.
@@ -5019,12 +5198,18 @@ export default function App() {
                 <span className="font-bold text-[11px] text-white truncate">
                   {embedPopup.status === 'processing' 
                     ? 'Embedding metadata...' 
-                    : ((embedPopup.renamedDiskCount || 0) >= embedPopup.total && embedPopup.inPlaceCount > 0 
+                    : (embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
                         ? 'Renamed & Embedded In-Place!' 
-                        : 'Embedded & Renamed (Ready!)')}
+                        : embedPopup.inPlaceCount > 0
+                          ? 'Metadata Saved — Rename Ready'
+                          : 'Disk Access Needed')}
                 </span>
                 <span className="text-[8px] px-1 py-0.2 rounded bg-emerald-500/25 text-emerald-300 font-mono font-bold tracking-tight shrink-0">
-                  {(embedPopup.renamedDiskCount || 0) >= embedPopup.total && embedPopup.inPlaceCount > 0 ? 'DISK RENAMED' : 'RENAMED & EMBEDDED'}
+                  {embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
+                    ? 'DISK RENAMED'
+                    : embedPopup.inPlaceCount > 0
+                      ? 'METADATA SAVED'
+                      : 'CONNECT DISK'}
                 </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -5060,12 +5245,38 @@ export default function App() {
               </span>
               <span className="text-emerald-400 font-semibold shrink-0">
                 {embedPopup.status === 'completed' 
-                  ? (embedPopup.inPlaceCount > 0
-                      ? `✓ Main File Saved (${embedPopup.inPlaceCount})` 
-                      : 'Disk Access Needed') 
+                  ? (embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
+                      ? `✓ Saved & Renamed (${embedPopup.inPlaceCount})`
+                      : embedPopup.inPlaceCount > 0
+                        ? `✓ Inside Saved (${embedPopup.inPlaceCount})`
+                        : 'Disk Access Needed') 
                   : 'IPTC/EXIF/XMP'}
               </span>
             </div>
+
+            {/* 1-Click Folder Connect to Rename Main Files on Disk when metadata was saved via SELECT FILE (no folder handle yet) */}
+            {embedPopup.status === 'completed' && embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) < embedPopup.inPlaceCount && settings.autoSyncFilenameWithTitle !== false && !isInIframeSafe() && (
+              <div className="pt-1.5 mt-1 border-t border-slate-700/70 flex flex-col gap-1.5">
+                <p className="text-[10px] text-amber-300 leading-snug">
+                  মূল ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে। Chrome-এ ফাইলের নাম (Filename) সরাসরি পরিবর্তন করতে ১ বার ফোল্ডার কানেক্ট করুন (Desktop/Downloads-এর বাইরে D: বা E: ফোল্ডারে রাখুন):
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const targetType = embedPopup.type === 'single' ? 'all' : embedPopup.type;
+                    setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                    await handleDirectorySelect(targetType);
+                    if (directoryHandleRef.current) {
+                      await handleEmbed(targetType);
+                    }
+                  }}
+                  className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                >
+                  <FolderCheck size={12} />
+                  <span>ফোল্ডার সিলেক্ট করে ফাইল রিনেম করুন (১ বার)</span>
+                </button>
+              </div>
+            )}
 
             {/* Direct Main-File Disk Write Action ONLY (Zero ZIP Download!) when browser has no disk handle yet */}
             {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
@@ -5097,7 +5308,7 @@ export default function App() {
                 ) : (
                   <>
                     <p className="text-[10px] text-amber-300 leading-snug">
-                      মূল ফাইলে সরাসরি মেটাডাটা বসাতে ফোল্ডার বা ফাইল পারমিশন দিন (কোনো ZIP ডাউনলোড হবে না):
+                      মূল ফাইলে সরাসরি মেটাডাটা বসাতে ও ফাইল রিনেম করতে ফোল্ডার পারমিশন দিন (কোনো ZIP ডাউনলোড হবে না):
                     </p>
                     <button
                       type="button"
@@ -5111,7 +5322,7 @@ export default function App() {
                       className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
                     >
                       <FolderCheck size={12} />
-                      <span>ফোল্ডার সিলেক্ট করে মেইন ফাইলে Embed করুন</span>
+                      <span>ফোল্ডার সিলেক্ট করে মেইন ফাইলে Embed ও Rename করুন</span>
                     </button>
                     <button
                       type="button"
