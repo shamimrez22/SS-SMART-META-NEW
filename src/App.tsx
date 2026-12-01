@@ -75,7 +75,7 @@ import {
   generateCompanionJpgBlob
 } from './services/embedService';
 import { StockMetadata, ApiConfig, GeneratorSettings, ApiStatus, HistoryItem, StockMarketplace } from './types';
-import { generateMetadata, testApiConnection, extractEpsThumbnail, extractVideoThumbnail, renderSvgThumbnail, applyTitleAndKeywordsAffixes, buildLocalSmartMetadata, enforceStockTitleWordLimits, generateVectorArtboardThumbnail } from './services/aiService';
+import { generateMetadata, testApiConnection, extractEpsThumbnail, extractVideoThumbnail, renderSvgThumbnail, applyTitleAndKeywordsAffixes, buildLocalSmartMetadata, enforceStockTitleWordLimits, generateVectorArtboardThumbnail, isPlaceholderVectorPreview } from './services/aiService';
 import { AssetInspector } from './components/AssetInspector';
 import { ExtensionsModal } from './components/ExtensionsModal';
 import { MetaMasterView } from './components/MetaMasterView';
@@ -1693,8 +1693,10 @@ export default function App() {
   const assetThumbQueueRef = useRef<Array<{ run: () => Promise<string | undefined>; resolve: (url: string | undefined) => void }>>([]);
   const activeAssetThumbWorkersRef = useRef(0);
 
+  const previewRenderInFlightRef = useRef<Set<string>>(new Set());
+
   const pumpAssetThumbnailQueue = () => {
-    while (activeAssetThumbWorkersRef.current < 2 && assetThumbQueueRef.current.length > 0) {
+    while (activeAssetThumbWorkersRef.current < 3 && assetThumbQueueRef.current.length > 0) {
       const task = assetThumbQueueRef.current.shift()!;
       activeAssetThumbWorkersRef.current++;
       task.run()
@@ -1907,14 +1909,25 @@ export default function App() {
             (mergedItem as any).currentDiskFilename = foundMatch.file.name;
             (mergedItem as any).parentDirHandle = foundMatch.parentDir;
 
-            if (!ex.previewUrl && foundMatch.file.type.startsWith('image/')) {
-              enqueueMemoryThumbnail(foundMatch.file).then(thumb => {
-                if (thumb) {
-                  setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
-                  const t = filesRef.current.find(item => item.id === ex.id);
-                  if (t) t.previewUrl = thumb;
-                }
-              });
+            const fExt = (foundMatch.file.name.split('.').pop() || '').toLowerCase();
+            if (!ex.previewUrl || isPlaceholderVectorPreview(ex.previewUrl)) {
+              if (['eps', 'ai', 'svg'].includes(fExt)) {
+                enqueueAssetThumbnail(() => fExt === 'svg' ? renderSvgThumbnail(foundMatch.file) : extractEpsThumbnail(foundMatch.file, false)).then(thumb => {
+                  if (thumb && !isPlaceholderVectorPreview(thumb)) {
+                    setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
+                    const t = filesRef.current.find(item => item.id === ex.id);
+                    if (t) t.previewUrl = thumb;
+                  }
+                }).catch(() => {});
+              } else if (foundMatch.file.type.startsWith('image/')) {
+                enqueueMemoryThumbnail(foundMatch.file).then(thumb => {
+                  if (thumb) {
+                    setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
+                    const t = filesRef.current.find(item => item.id === ex.id);
+                    if (t) t.previewUrl = thumb;
+                  }
+                });
+              }
             }
             return mergedItem;
           }
@@ -2086,6 +2099,16 @@ export default function App() {
             };
             (mergedItem as any).initialDiskFilename = foundMatch.file.name;
             (mergedItem as any).currentDiskFilename = foundMatch.file.name;
+            const fExt = (foundMatch.file.name.split('.').pop() || '').toLowerCase();
+            if ((!ex.previewUrl || isPlaceholderVectorPreview(ex.previewUrl)) && ['eps', 'ai', 'svg'].includes(fExt)) {
+              enqueueAssetThumbnail(() => fExt === 'svg' ? renderSvgThumbnail(foundMatch.file) : extractEpsThumbnail(foundMatch.file, false)).then(thumb => {
+                if (thumb && !isPlaceholderVectorPreview(thumb)) {
+                  setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
+                  const t = filesRef.current.find(item => item.id === ex.id);
+                  if (t) t.previewUrl = thumb;
+                }
+              }).catch(() => {});
+            }
             return mergedItem;
           }
           return ex;
@@ -4481,25 +4504,35 @@ export default function App() {
             if (target) target.previewUrl = thumb;
           }
         }).catch(() => {});
-      } else if (isVec && ext !== 'svg') {
-        const vecStem = file.name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
-        const pairedImg = companionImgByStem.get(vecStem);
-        if (pairedImg) {
-          enqueueMemoryThumbnail(pairedImg).then(memThumb => {
-            if (memThumb) {
-              setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: memThumb } : item));
+      } else if (isVec) {
+        if (ext === 'svg') {
+          renderSvgThumbnail(file).then(svgThumb => {
+            if (svgThumb) {
+              setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: svgThumb } : item));
               const target = filesRef.current.find(item => item.id === id);
-              if (target) target.previewUrl = memThumb;
+              if (target) target.previewUrl = svgThumb;
             }
           }).catch(() => {});
         } else {
-          enqueueAssetThumbnail(() => extractEpsThumbnail(file, false)).then(thumb => {
-            if (thumb) {
-              setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: thumb } : item));
-              const target = filesRef.current.find(item => item.id === id);
-              if (target) target.previewUrl = thumb;
-            }
-          }).catch(() => {});
+          const vecStem = file.name.replace(/\.[^/.]+$/, '').toLowerCase().trim();
+          const pairedImg = companionImgByStem.get(vecStem);
+          if (pairedImg) {
+            enqueueMemoryThumbnail(pairedImg).then(memThumb => {
+              if (memThumb) {
+                setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: memThumb } : item));
+                const target = filesRef.current.find(item => item.id === id);
+                if (target) target.previewUrl = memThumb;
+              }
+            }).catch(() => {});
+          } else {
+            enqueueAssetThumbnail(() => extractEpsThumbnail(file, false)).then(thumb => {
+              if (thumb) {
+                setFiles(prev => prev.map(item => item.id === id ? { ...item, previewUrl: thumb } : item));
+                const target = filesRef.current.find(item => item.id === id);
+                if (target) target.previewUrl = thumb;
+              }
+            }).catch(() => {});
+          }
         }
       }
 
@@ -5323,7 +5356,10 @@ export default function App() {
                       const fObj = fileObjects[previewModalFile.id] || fileObjectsRef.current[previewModalFile.id];
                       if (!fObj) return;
                       showNotification("Rendering high-definition vector preview...", "info");
-                      const thumb = await extractEpsThumbnail(fObj, false);
+                      const lowerExt = (previewModalFile.fileType || previewModalFile.filename.split('.').pop() || '').toLowerCase();
+                      const thumb = lowerExt === 'svg'
+                        ? await renderSvgThumbnail(fObj)
+                        : await extractEpsThumbnail(fObj, false, true);
                       if (thumb) {
                         setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: thumb } : f));
                         const target = filesRef.current.find(f => f.id === previewModalFile.id);
@@ -5483,15 +5519,16 @@ export default function App() {
                     }
                   }
 
-                  if (['eps', 'ai'].includes(ext)) {
-                    if (previewModalFile.previewUrl) {
+                  if (['eps', 'ai', 'svg'].includes(ext)) {
+                    const hasRealVectorPreview = Boolean(previewModalFile.previewUrl && !isPlaceholderVectorPreview(previewModalFile.previewUrl));
+                    if (hasRealVectorPreview) {
                       return (
                         <div className="relative flex flex-col items-center justify-center max-h-[460px] max-w-full overflow-auto w-full custom-scrollbar">
                           <img 
                             src={previewModalFile.previewUrl} 
                             alt={previewModalFile.filename} 
                             style={{ transform: `scale(${previewZoom})`, transformOrigin: 'center center', transition: 'transform 0.2s ease-out' }}
-                            className="max-h-[440px] max-w-full rounded shadow-md object-contain select-none"
+                            className="max-h-[440px] max-w-full rounded shadow-md object-contain select-none bg-white"
                             referrerPolicy="no-referrer"
                           />
                           <div className="absolute top-2 left-2 bg-black/80 backdrop-blur-xs text-amber-300 text-[10px] font-bold px-2 py-0.5 rounded border border-amber-500/40 flex items-center gap-1 shadow-md z-10">
@@ -5502,26 +5539,27 @@ export default function App() {
                       );
                     }
                     if (fObj) {
-                      // Trigger extraction immediately
-                      extractEpsThumbnail(fObj, false).then(thumb => {
-                        if (thumb) {
-                          setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: thumb } : f));
-                          const target = filesRef.current.find(f => f.id === previewModalFile.id);
-                          if (target) target.previewUrl = thumb;
-                        } else {
-                          const art = generateVectorArtboardThumbnail(previewModalFile.filename, '') || '';
-                          if (art) {
-                            setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: art } : f));
+                      // Trigger real extraction immediately (guarded so it doesn't fire duplicate concurrent requests)
+                      if (!previewRenderInFlightRef.current.has(previewModalFile.id)) {
+                        previewRenderInFlightRef.current.add(previewModalFile.id);
+                        const renderPromise = ext === 'svg'
+                          ? renderSvgThumbnail(fObj)
+                          : extractEpsThumbnail(fObj, false, true);
+                        renderPromise.then(thumb => {
+                          if (thumb && !isPlaceholderVectorPreview(thumb)) {
+                            setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: thumb } : f));
                             const target = filesRef.current.find(f => f.id === previewModalFile.id);
-                            if (target) target.previewUrl = art;
+                            if (target) target.previewUrl = thumb;
                           }
-                        }
-                      });
+                        }).catch(() => {}).finally(() => {
+                          setTimeout(() => previewRenderInFlightRef.current.delete(previewModalFile.id), 3000);
+                        });
+                      }
                       return (
                         <div className="flex flex-col items-center justify-center text-cyan-400 gap-3 p-8">
                           <RefreshCw size={36} className="animate-spin text-cyan-400" />
                           <span className="text-xs uppercase tracking-widest font-bold text-cyan-300">Rendering Vector Preview...</span>
-                          <span className="text-[10px] text-muted-foreground font-medium">Ghostscript high-definition vector rendering in progress</span>
+                          <span className="text-[10px] text-muted-foreground font-medium">High-definition vector preview is loading</span>
                         </div>
                       );
                     }

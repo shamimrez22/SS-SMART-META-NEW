@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { StockMetadata } from '../types';
 import { cn } from '../lib/utils';
-import { extractEpsThumbnail, extractVideoThumbnail, renderSvgThumbnail, generateVectorArtboardThumbnail } from '../services/aiService';
+import { extractEpsThumbnail, extractVideoThumbnail, renderSvgThumbnail, generateVectorArtboardThumbnail, isPlaceholderVectorPreview } from '../services/aiService';
 
 interface AssetInspectorProps {
   file: StockMetadata | null;
@@ -84,29 +84,30 @@ export const AssetInspector: React.FC<AssetInspectorProps> = ({
   const isVideo = ['mp4', 'mov', 'avi', 'm4v', 'webm', 'mkv', 'wmv'].includes(ext);
   const isVector = ['eps', 'ai', 'svg'].includes(ext);
 
-  // Dynamic preview extraction when viewing an asset that has not yet rendered its thumbnail
+  // Dynamic preview extraction when viewing an asset that has not yet rendered its real thumbnail
   useEffect(() => {
-    if (!file || file.previewUrl || !actualFile) return;
+    if (!file || !actualFile) return;
+    if (file.previewUrl && !isPlaceholderVectorPreview(file.previewUrl)) return;
     let isCancelled = false;
 
     const runExtract = async () => {
       setIsExtractingPreview(true);
       try {
-        if (isVector) {
-          const thumb = await extractEpsThumbnail(actualFile, false);
+        if (ext === 'svg') {
+          const thumb = await renderSvgThumbnail(actualFile);
           if (thumb && !isCancelled) {
             updateFile(file.id, { previewUrl: thumb });
-          } else if (!isCancelled) {
+          }
+        } else if (isVector) {
+          const thumb = await extractEpsThumbnail(actualFile, false, true);
+          if (thumb && !isPlaceholderVectorPreview(thumb) && !isCancelled) {
+            updateFile(file.id, { previewUrl: thumb });
+          } else if (!file.previewUrl && !isCancelled) {
             const art = generateVectorArtboardThumbnail(file.filename, '') || '';
             if (art) updateFile(file.id, { previewUrl: art });
           }
         } else if (isVideo) {
           const thumb = await extractVideoThumbnail(actualFile);
-          if (thumb && !isCancelled) {
-            updateFile(file.id, { previewUrl: thumb });
-          }
-        } else if (ext === 'svg') {
-          const thumb = await renderSvgThumbnail(actualFile);
           if (thumb && !isCancelled) {
             updateFile(file.id, { previewUrl: thumb });
           }

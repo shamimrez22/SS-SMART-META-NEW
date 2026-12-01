@@ -28,7 +28,7 @@ async function startServer() {
   let activeEpsRenders = 0;
   const epsRenderQueue: Array<() => void> = [];
   const acquireEpsRenderSlot = (): Promise<void> => {
-    if (activeEpsRenders < 2) {
+    if (activeEpsRenders < 4) {
       activeEpsRenders++;
       return Promise.resolve();
     }
@@ -101,9 +101,12 @@ async function startServer() {
       const isSvgBased = /^\s*(<\?xml|<!DOCTYPE\s+svg|<svg[\s>])/i.test(headText) || headText.slice(0, 4096).includes("<svg");
       let rendered = false;
 
-      const isHires = req.query.hires === 'true' || Boolean(req.query.size);
-      const targetDim = Math.max(800, Math.min(8000, Number(req.query.size) || (isHires ? 4000 : 1200)));
-      const quality = isHires ? 96 : 92;
+      const isHires = req.query.hires === 'true';
+      const requestedSize = Number(req.query.size);
+      const targetDim = requestedSize > 0
+        ? Math.max(320, Math.min(8000, requestedSize))
+        : (isHires ? 4000 : 640);
+      const quality = isHires ? 96 : 88;
 
       // Parse EPS BoundingBox and Illustrator Artboard dimensions from header/XMP
       let bboxW = 0;
@@ -140,9 +143,11 @@ async function startServer() {
       }
 
       const maxBboxPt = Math.max(bboxW, bboxH, 100);
+      const maxAllowedDpi = isHires ? 600 : 300;
+      const minAllowedDpi = isHires ? 150 : 96;
       const calcDpi = bboxW > 0 && bboxH > 0
-        ? Math.max(150, Math.min(1200, Math.round((targetDim * 72) / maxBboxPt)))
-        : (isHires ? 400 : 180);
+        ? Math.max(minAllowedDpi, Math.min(maxAllowedDpi, Math.round((targetDim * 72) / maxBboxPt)))
+        : (isHires ? 300 : 150);
 
       // 1. Primary vector rasterization (SVG via ImageMagick convert, PDF/EPS via Ghostscript -dEPSCrop)
       if (isSvgBased) {
@@ -198,7 +203,7 @@ async function startServer() {
             "-dGraphicsAlphaBits=4",
             `-sOutputFile=${tempRawJpgPath}`,
             tempEpsPath
-          ], { timeout: 18000 });
+          ], { timeout: 24000 });
           if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
             rendered = true;
           }
@@ -219,7 +224,25 @@ async function startServer() {
               "-dGraphicsAlphaBits=4",
               `-sOutputFile=${tempRawJpgPath}`,
               tempEpsPath
-            ], { timeout: 18000 });
+            ], { timeout: 24000 });
+            if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
+              rendered = true;
+            }
+          } catch {}
+        }
+
+        if (!rendered) {
+          try {
+            await execFileAsync("convert", [
+              "-density", String(Math.min(200, calcDpi)),
+              "-background", "white",
+              tempEpsPath,
+              "-alpha", "remove",
+              "-flatten",
+              "-resize", `${targetDim}x${targetDim}`,
+              "-quality", String(quality),
+              tempRawJpgPath
+            ], { timeout: 20000 });
             if (fs.existsSync(tempRawJpgPath) && fs.statSync(tempRawJpgPath).size > 0) {
               rendered = true;
             }
@@ -296,23 +319,25 @@ async function startServer() {
         }
       }
 
-      // 2. Fallback: Embedded TIFF in DOS EPS Header
+      // 2. Fallback: Embedded TIFF in DOS EPS Header (flattened onto clean white background)
       if (!rendered && tiffOffset > 0 && tiffLength > 0 && tiffOffset + tiffLength <= buffer.length) {
         try {
           const tiffBuf = buffer.subarray(tiffOffset, tiffOffset + tiffLength);
           await fs.promises.writeFile(tempTiffPath, tiffBuf);
           await execFileAsync("convert", [
             tempTiffPath,
+            "-background", "white",
+            "-alpha", "remove",
+            "-alpha", "off",
             "-fuzz", "3%",
             "-trim",
             "+repage",
             "-resize", `${Math.round(targetDim * 0.84)}x${Math.round(targetDim * 0.84)}`,
-            "-background", "white",
             "-gravity", "center",
             "-extent", `${targetDim}x${targetDim}`,
             "-quality", String(quality),
             tempJpgPath
-          ], { timeout: 8000 });
+          ], { timeout: 10000 });
           if (fs.existsSync(tempJpgPath) && fs.statSync(tempJpgPath).size > 0) {
             rendered = true;
           }

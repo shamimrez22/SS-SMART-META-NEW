@@ -839,6 +839,11 @@ export function generateVectorArtboardThumbnail(filename: string, _headerText?: 
   return INSTANT_EPS_SVG_URI;
 }
 
+export function isPlaceholderVectorPreview(url?: string | null): boolean {
+  if (!url) return true;
+  return url === INSTANT_EPS_SVG_URI;
+}
+
 /**
  * Fast filter to detect corrupted stride-shift barcode / vertical zebra stripe artifacts
  * common when decoding unaligned 1-bit / 8-bit TIFF or raw hex rasters
@@ -946,12 +951,12 @@ function findXmpJpegThumbnail(text: string): { dataUrl: string; mime: string } |
  */
 function findEmbeddedBinaryJpeg(buf: ArrayBuffer): string | null {
   const u8 = new Uint8Array(buf);
-  const len = Math.min(u8.length, 256 * 1024); // Cap scan to 256KB max to prevent main-thread freeze
+  const len = Math.min(u8.length, 3 * 1024 * 1024); // Scan up to 3MB so Illustrator embedded JPEGs after 256KB are found
   // Scan for JPEG SOI (FF D8 FF)
   for (let i = 0; i < len - 100; i++) {
     if (u8[i] === 0xFF && u8[i + 1] === 0xD8 && u8[i + 2] === 0xFF) {
       // Find JPEG EOI (FF D9)
-      const maxScan = Math.min(len - 1, i + 512 * 1024);
+      const maxScan = Math.min(len - 1, i + 2 * 1024 * 1024);
       let foundEnd = -1;
       for (let j = i + 200; j < maxScan; j++) {
         if (u8[j] === 0xFF && u8[j + 1] === 0xD9) {
@@ -1158,10 +1163,18 @@ function decodeTiffIfdToRgba(ifd: any): Uint8Array | null {
   return rgba;
 }
 
-export async function extractEpsThumbnail(file: File, forAi: boolean = false): Promise<string | undefined> {
+export async function extractEpsThumbnail(file: File, forAi: boolean = false, forceRefresh: boolean = false): Promise<string | undefined> {
+  const lowerName = (file?.name || '').toLowerCase();
+  if (lowerName.endsWith('.svg') || (file?.type || '').toLowerCase().includes('svg')) {
+    return renderSvgThumbnail(file);
+  }
+
   const cacheKey = `${file.name}_${file.size}_${file.lastModified}`;
-  if (epsThumbnailCache.has(cacheKey)) {
-    return epsThumbnailCache.get(cacheKey);
+  if (!forceRefresh && epsThumbnailCache.has(cacheKey)) {
+    const cached = epsThumbnailCache.get(cacheKey);
+    if (cached && !isPlaceholderVectorPreview(cached)) {
+      return cached;
+    }
   }
 
   let headText = '';
@@ -1194,12 +1207,13 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
     }
 
     // 2. Server-Side Ghostscript Vector Rendering (/api/render-eps) - Ensures 100% real visual preview for both preview modal and AI vision analysis!
-    if (typeof window !== 'undefined' && file.size <= 50 * 1024 * 1024) {
+    if (typeof window !== 'undefined' && file.size <= 120 * 1024 * 1024) {
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 12000);
+        const timeoutId = setTimeout(() => controller.abort(), 30000);
+        const targetSize = forAi ? 1024 : 640;
 
-        const res = await fetch('/api/render-eps', {
+        const res = await fetch(`/api/render-eps?size=${targetSize}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/postscript' },
           body: file,
@@ -1214,8 +1228,8 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
             return resData.preview;
           }
         }
-      } catch (apiErr) {
-        // Handled silently
+      } catch {
+        // Fall through to client-side decoders
       }
     }
 
@@ -1232,7 +1246,7 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
       console.warn("Binary JPEG scan attempt:", binErr);
     }
 
-    // 4. Safe DOS EPS Header TIFF Preview (with Barcode/Glitch Detection)
+    // 4. Safe DOS EPS Header TIFF Preview (with Grayscale+Alpha / Planar / Palette decoder & Glitch Detection)
     if (file.size >= 30) {
       try {
         const headerBuf = await file.slice(0, 30).arrayBuffer();
@@ -1272,16 +1286,15 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false): P
             }
           }
         }
-      } catch (tiffErr) {
+      } catch {
         // Handled silently
       }
     }
 
-    // 5. Clean Vector Artboard Fallback (Instant, zero lag)
+    // 5. Clean Vector Artboard Fallback (NEVER cache placeholder so retries / Render button always re-attempt real rendering!)
     if (forAi) return undefined;
     const artboard = generateVectorArtboardThumbnail(file.name, headText);
     if (artboard) {
-      epsThumbnailCache.set(cacheKey, artboard);
       return artboard;
     }
   } catch (err) {
