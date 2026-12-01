@@ -659,41 +659,69 @@ async function startServer() {
       return res.status(400).json({ error: { message: "Invalid API key format" } });
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
+    const executeUpstream = async () => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 35000);
+      try {
+        const response = await fetch(normalizedUrl, {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Authorization": `Bearer ${cleanKey}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify(body)
+        });
+        const rawText = await response.text();
+        let data: any = null;
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          data = { error: { message: rawText.slice(0, 300) || `Upstream error (${response.status})` } };
+        }
+        return { status: response.status, ok: response.ok, data, retryAfter: response.headers.get("retry-after") };
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
 
     try {
-      const response = await fetch(normalizedUrl, {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Authorization": `Bearer ${cleanKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(body)
-      });
-
-      const rawText = await response.text();
-      let data: any = null;
-      try {
-        data = rawText ? JSON.parse(rawText) : {};
-      } catch {
-        data = { error: { message: rawText.slice(0, 300) || `Upstream error (${response.status})` } };
+      let result: { status: number; ok: boolean; data: any; retryAfter: string | null } | null = null;
+      let lastErr: any = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          result = await executeUpstream();
+          if (result.ok || ![502, 503, 504].includes(result.status)) {
+            break;
+          }
+          if (attempt === 0) {
+            await new Promise(r => setTimeout(r, 1200));
+          }
+        } catch (err: any) {
+          lastErr = err;
+          if (attempt === 0) {
+            await new Promise(r => setTimeout(r, 1200));
+          }
+        }
       }
 
-      if (!response.ok) {
-        return res.status(response.status).json(data);
+      if (!result) {
+        throw lastErr || new Error("Upstream AI request failed");
       }
 
-      return res.json(data);
+      if (result.retryAfter) {
+        res.setHeader("Retry-After", result.retryAfter);
+      }
+      if (!result.ok) {
+        return res.status(result.status).json(result.data);
+      }
+      return res.json(result.data);
     } catch (error: any) {
       const isTimeout = error?.name === "AbortError";
       console.error("AI Proxy Error:", isTimeout ? "Upstream request timed out" : (error?.message || "Unknown error"));
-      return res.status(isTimeout ? 504 : 500).json({
-        error: { message: isTimeout ? "AI provider request timed out" : (error?.message || "Internal Server Error") }
+      return res.status(isTimeout ? 504 : 502).json({
+        error: { message: isTimeout ? "AI provider request timed out" : (error?.message || "Transient upstream network error") }
       });
-    } finally {
-      clearTimeout(timeout);
     }
   });
 

@@ -823,11 +823,81 @@ export async function generateMetadata(
       ? (normalizedRequested as 'gemini' | 'groq' | 'mistral' | 'zai')
       : 'gemini';
 
+  const isTransientError = (err: any): boolean => {
+    if (err?.name === 'AbortError' && signal?.aborted) return false;
+    const msg = String(err?.message || err || '').toLowerCase();
+    // Permanent auth/config errors should not waste retry rounds
+    if (
+      msg.includes('invalid or unauthorized api key') ||
+      msg.includes('invalid api key') ||
+      msg.includes('api key not valid') ||
+      msg.includes('no ') && msg.includes('api key configured')
+    ) {
+      return false;
+    }
+    return (
+      err?.name === 'AbortError' ||
+      msg.includes('429') ||
+      msg.includes('rate') ||
+      msg.includes('limit') ||
+      msg.includes('quota') ||
+      msg.includes('overloaded') ||
+      msg.includes('temporarily') ||
+      msg.includes('busy') ||
+      msg.includes('networkerror') ||
+      msg.includes('failed to fetch') ||
+      msg.includes('load failed') ||
+      msg.includes('network') ||
+      msg.includes('timeout') ||
+      msg.includes('timed out') ||
+      msg.includes('500') ||
+      msg.includes('502') ||
+      msg.includes('503') ||
+      msg.includes('504') ||
+      msg.includes('empty response') ||
+      msg.includes('unexpected end') ||
+      msg.includes('json')
+    );
+  };
+
+  const sleepWithAbort = (ms: number) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException('Aborted', 'AbortError'));
+        return;
+      }
+      const t = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(t);
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+
   try {
     if (selectedProvider === 'gemini') {
-      const srvRes = await callServerGemini(file, settings, allGeminiKeys, previewUrl, signal);
-      if (srvRes && srvRes.title) return srvRes;
-      throw new Error(`Google Gemini could not generate metadata for ${file.name}`);
+      let lastGemErr: any = null;
+      const gemBackoffs = [2200, 5000, 9000];
+      for (let round = 0; round <= gemBackoffs.length; round++) {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+        try {
+          const srvRes = await callServerGemini(file, settings, allGeminiKeys, previewUrl, signal);
+          if (srvRes && srvRes.title) return srvRes;
+          throw new Error(`Google Gemini could not generate metadata for ${file.name}`);
+        } catch (gemErr: any) {
+          if (gemErr?.name === 'AbortError' && signal?.aborted) throw gemErr;
+          lastGemErr = gemErr;
+          if (!isTransientError(gemErr) || round >= gemBackoffs.length) {
+            throw gemErr;
+          }
+          const jitter = Math.floor(Math.random() * 700);
+          await sleepWithAbort(gemBackoffs[round] + jitter);
+        }
+      }
+      throw lastGemErr || new Error(`Google Gemini could not generate metadata for ${file.name}`);
     }
 
     // Non-Gemini providers: strictly run ONLY the selected provider (never silently fall back to Gemini!)
@@ -852,36 +922,31 @@ export async function generateMetadata(
     }
 
     let lastError: any = null;
-    let sawRateLimit = false;
+    const roundBackoffs = [2500, 5000, 9000, 14000];
 
-    for (const currentKey of orderedKeys) {
-      if (!currentKey) continue;
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      try {
-        const tpRes = await generateWithOpenAICompatible(file, settings, currentKey, selectedProvider, previewUrl, signal);
-        if (tpRes && tpRes.title) return tpRes;
-      } catch (tpErr: any) {
-        if (tpErr?.name === 'AbortError') throw tpErr;
-        lastError = tpErr;
-        if (String(tpErr?.message || '').toLowerCase().includes('rate limit') || String(tpErr?.message || '').includes('429')) {
-          sawRateLimit = true;
-        }
-        console.warn(`${providerLabel} key failed, trying next configured ${providerLabel} key:`, tpErr);
-      }
-    }
-
-    // On transient rate-limit / concurrency spikes, perform 1 polite backoff retry on the selected provider
-    if (sawRateLimit && orderedKeys.length > 0 && !signal?.aborted) {
-      await new Promise(resolve => setTimeout(resolve, 1800));
-      if (!signal?.aborted) {
+    for (let round = 0; round <= roundBackoffs.length; round++) {
+      let sawTransientThisRound = false;
+      for (const currentKey of orderedKeys) {
+        if (!currentKey) continue;
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         try {
-          const retryRes = await generateWithOpenAICompatible(file, settings, orderedKeys[0], selectedProvider, previewUrl, signal);
-          if (retryRes && retryRes.title) return retryRes;
-        } catch (retryErr: any) {
-          if (retryErr?.name === 'AbortError') throw retryErr;
-          lastError = retryErr;
+          const tpRes = await generateWithOpenAICompatible(file, settings, currentKey, selectedProvider, previewUrl, signal);
+          if (tpRes && tpRes.title) return tpRes;
+        } catch (tpErr: any) {
+          if (tpErr?.name === 'AbortError' && signal?.aborted) throw tpErr;
+          lastError = tpErr;
+          if (isTransientError(tpErr)) {
+            sawTransientThisRound = true;
+          }
+          console.warn(`${providerLabel} attempt (round ${round + 1}) failed:`, tpErr?.message || tpErr);
         }
       }
+
+      if (!sawTransientThisRound || round >= roundBackoffs.length || signal?.aborted) {
+        break;
+      }
+      const jitter = Math.floor(Math.random() * 800);
+      await sleepWithAbort(roundBackoffs[round] + jitter);
     }
 
     throw lastError || new Error(`${providerLabel} could not generate metadata for ${file.name}.`);
@@ -1914,7 +1979,7 @@ async function generateWithOpenAICompatible(
   }
 
   if (imageData && imageData.startsWith('data:image/') && !imageData.startsWith('data:image/svg')) {
-    const cleanImg = await normalizeDataUrlToCleanJpeg(imageData, 512, 0.75);
+    const cleanImg = await normalizeDataUrlToCleanJpeg(imageData, provider === 'zai' ? 384 : 448, 0.72);
     imageData = cleanImg || undefined;
   } else {
     imageData = undefined;
@@ -1970,39 +2035,61 @@ async function generateWithOpenAICompatible(
   };
 
   const sendProxyRequest = async (targetUrl: string, payload: Record<string, any>, reqSignal: AbortSignal) => {
-    let response = await fetch("/api/ai-proxy", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        url: targetUrl,
-        apiKey,
-        body: payload
-      }),
-      signal: reqSignal
-    });
+    let lastNetErr: any = null;
+    const netDelays = [1200, 2600];
 
-    const proxyCt = response.headers.get('content-type') || '';
-    if (response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
-      // Static host without Express /api/ai-proxy: call provider directly with user's BYOK key
-      response = await fetch(targetUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(payload),
-        signal: reqSignal
-      });
+    for (let netAttempt = 0; netAttempt <= netDelays.length; netAttempt++) {
+      if (reqSignal.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        let response = await fetch("/api/ai-proxy", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            url: targetUrl,
+            apiKey,
+            body: payload
+          }),
+          signal: reqSignal
+        });
+
+        const proxyCt = response.headers.get('content-type') || '';
+        if (response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
+          // Static host without Express /api/ai-proxy: call provider directly with user's BYOK key
+          response = await fetch(targetUrl, {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${apiKey}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify(payload),
+            signal: reqSignal
+          });
+        }
+
+        // Automatically retry transient gateway/network 5xx blips before returning
+        if ([502, 503, 504].includes(response.status) && netAttempt < netDelays.length) {
+          await new Promise(r => setTimeout(r, netDelays[netAttempt]));
+          continue;
+        }
+        return response;
+      } catch (err: any) {
+        if (err?.name === 'AbortError') throw err;
+        lastNetErr = err;
+        if (netAttempt < netDelays.length) {
+          await new Promise(r => setTimeout(r, netDelays[netAttempt]));
+          continue;
+        }
+      }
     }
-    return response;
+    throw lastNetErr || new Error("NetworkError when attempting to fetch resource.");
   };
 
   try {
-    // Keep per-3P-key timeout bounded at 28s so failover completes well inside batch limit
+    // Allow up to 42s per request so slower free-tier Vision responses complete cleanly without false timeouts
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 28000);
+    const timeoutId = setTimeout(() => controller.abort(), 42000);
     const onParentAbort = () => controller.abort();
     if (signal) {
       if (signal.aborted) {
@@ -2016,37 +2103,38 @@ async function generateWithOpenAICompatible(
       let activeUrl = defaultUrl;
       let response = await sendProxyRequest(activeUrl, buildRequestBody(model, Boolean(imageData), provider === 'zai'), controller.signal);
 
-      // If Z.AI rejects on the first endpoint (401/403/404/429 balance), try the remaining official Z.AI/BigModel endpoints
-      if (provider === 'zai' && !response.ok && [400, 401, 403, 404, 429].includes(response.status)) {
-        const altUrls = ZAI_ENDPOINTS.filter(u => u !== activeUrl);
-        // First retry without thinking param or with free glm-4.5-flash / glm-4.7-flash on same endpoint if 400/404
+      // IMPORTANT: NEVER storm alternate endpoints on 429 (Rate Limit) or 5xx!
+      // Only retry model/param adjustments on 400/404, or probe alternate Z.AI endpoints on 401/403/404 when no verified endpoint is cached yet.
+      if (provider === 'zai' && !response.ok) {
         if (response.status === 400 || response.status === 404) {
           const retryModel = imageData ? "glm-4.6v-flash" : "glm-4.5-flash";
           response = await sendProxyRequest(activeUrl, buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
-          if (!response.ok && imageData) {
+          if (!response.ok && imageData && (response.status === 400 || response.status === 404)) {
             response = await sendProxyRequest(activeUrl, buildRequestBody("glm-4.5-flash", false, false), controller.signal);
           }
-          if (!response.ok) {
+          if (!response.ok && (response.status === 400 || response.status === 404)) {
             response = await sendProxyRequest(activeUrl, buildRequestBody("glm-4.7-flash", false, false), controller.signal);
           }
         }
-        // Try alternate official Z.AI endpoints if still failing
-        if (!response.ok) {
+        if (!response.ok && [401, 403, 404].includes(response.status) && !zaiEndpointCache.has(apiKey)) {
+          const altUrls = ZAI_ENDPOINTS.filter(u => u !== activeUrl);
           for (const altUrl of altUrls) {
-            const altRes = await sendProxyRequest(altUrl, buildRequestBody(imageData ? "glm-4.6v-flash" : "glm-4.5-flash", Boolean(imageData), false), controller.signal);
-            if (altRes.ok) {
-              activeUrl = altUrl;
-              response = altRes;
-              break;
-            }
-            if (imageData && (altRes.status === 400 || altRes.status === 404)) {
-              const altTextRes = await sendProxyRequest(altUrl, buildRequestBody("glm-4.5-flash", false, false), controller.signal);
-              if (altTextRes.ok) {
+            try {
+              const altRes = await sendProxyRequest(altUrl, buildRequestBody(imageData ? "glm-4.6v-flash" : "glm-4.5-flash", Boolean(imageData), false), controller.signal);
+              if (altRes.ok) {
                 activeUrl = altUrl;
-                response = altTextRes;
+                response = altRes;
                 break;
               }
-            }
+              if (imageData && (altRes.status === 400 || altRes.status === 404)) {
+                const altTextRes = await sendProxyRequest(altUrl, buildRequestBody("glm-4.5-flash", false, false), controller.signal);
+                if (altTextRes.ok) {
+                  activeUrl = altUrl;
+                  response = altTextRes;
+                  break;
+                }
+              }
+            } catch {}
           }
         }
       } else if (response.status === 400 || response.status === 404) {

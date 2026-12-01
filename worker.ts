@@ -51,27 +51,38 @@ async function handleAiProxy(request: Request): Promise<Response> {
     return jsonResponse({ error: { message: "Invalid API key format" } }, 400);
   }
 
-  try {
-    const upstream = await fetch(normalizedUrl, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${cleanKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    });
-
-    const rawText = await upstream.text();
-    let data: any = {};
+  let lastErr: any = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      data = rawText ? JSON.parse(rawText) : {};
-    } catch {
-      data = { error: { message: rawText.slice(0, 300) || `Upstream error (${upstream.status})` } };
+      const upstream = await fetch(normalizedUrl, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${cleanKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+
+      const rawText = await upstream.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { error: { message: rawText.slice(0, 300) || `Upstream error (${upstream.status})` } };
+      }
+
+      if (upstream.ok || ![502, 503, 504].includes(upstream.status) || attempt === 1) {
+        return jsonResponse(data, upstream.status);
+      }
+      await new Promise((r) => setTimeout(r, 1200));
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+      }
     }
-    return jsonResponse(data, upstream.status);
-  } catch (err: any) {
-    return jsonResponse({ error: { message: err?.message || "Upstream AI request failed" } }, 502);
   }
+  return jsonResponse({ error: { message: lastErr?.message || "Upstream AI request failed" } }, 502);
 }
 
 async function handleTestKey(request: Request): Promise<Response> {

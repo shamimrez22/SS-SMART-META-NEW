@@ -3357,225 +3357,321 @@ export default function App() {
     setProgress({ current: 0, total: pendingFiles.length });
     showNotification(`🚀 ${providerDisplayNames[providerToUse]} দিয়ে মেটাডাটা তৈরি শুরু হয়েছে (${pendingFiles.length}টি ফাইল)...`, 'info');
 
-    // Multi-worker processing with safe rate-limit pacing so Vision AI processes each image cleanly without 429 quota exhaustion
+    // Zero-error adaptive concurrency:
+    // Free-tier providers like Z.AI / Groq / Mistral enforce strict per-key concurrency limits.
+    // Using 1 worker per configured key prevents 429 burst collisions and dropped sockets while scaling smoothly when multiple keys are added!
     const userMaxConcurrency = Math.max(1, Math.min(2, Number(settings?.concurrency) || 2));
-    const concurrency = Math.min(userMaxConcurrency, pendingFiles.length);
+    const providerSafeConcurrency = providerToUse === 'gemini'
+      ? userMaxConcurrency
+      : Math.min(userMaxConcurrency, Math.max(1, configuredKeysForProvider.length));
+    const concurrency = Math.min(providerSafeConcurrency, pendingFiles.length);
+    const baseInterRequestDelayMs = providerToUse === 'zai'
+      ? (configuredKeysForProvider.length <= 1 ? 650 : 350)
+      : 300;
+
+    let providerCooldownUntil = 0;
+    let consecutiveTransientHits = 0;
+    const completedIds = new Set<string>();
+    const pendingBatchIdSet = new Set<string>(pendingFiles.map(f => f.id));
+
     let autoEmbeddedDiskCount = 0;
     let autoEmbeddedRenamedCount = 0;
     let autoEmbeddedProcessedCount = 0;
     let lastAutoEmbeddedFilename = '';
-    
+
+    const waitRespectingStop = async (ms: number) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end && !stopRef.current && !abortCtrl.signal.aborted) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(20, end - Date.now()))));
+      }
+    };
+
+    const isPermanentAuthFailure = (msg: string) => {
+      const lower = msg.toLowerCase();
+      return (
+        lower.includes('invalid or unauthorized api key') ||
+        lower.includes('invalid api key') ||
+        lower.includes('api key not valid') ||
+        (lower.includes('no ') && lower.includes('api key configured'))
+      );
+    };
+
+    const processSingleQueueItem = async (fileMetadata: StockMetadata, maxItemRetries: number, interItemDelayMs: number): Promise<boolean> => {
+      // Check if file still exists in the list (wasn't deleted/cleared)
+      if (!filesRef.current.some(f => f.id === fileMetadata.id)) {
+        return true;
+      }
+
+      let actualFile = fileObjectsRef.current[fileMetadata.id] || fileObjects[fileMetadata.id];
+
+      if (!actualFile && (fileMetadata.handle || fileHandlesRef.current[fileMetadata.id])) {
+        try {
+          const h = fileMetadata.handle || fileHandlesRef.current[fileMetadata.id];
+          if (typeof h?.getFile === 'function') {
+            actualFile = await h.getFile();
+            fileObjectsRef.current[fileMetadata.id] = actualFile;
+          }
+        } catch (hErr) {
+          console.warn("Could not get file from handle:", hErr);
+        }
+      }
+
+      const currentActiveDir = (fileMetadata as any).parentDirHandle || directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+      if ((!actualFile || actualFile.size === 0) && currentActiveDir) {
+        try {
+          const h = await currentActiveDir.getFileHandle(fileMetadata.originalFilename || fileMetadata.filename);
+          if (h && typeof h.getFile === 'function') {
+            const diskFile = await h.getFile();
+            if (diskFile && diskFile.size > 0) {
+              actualFile = diskFile;
+              fileObjectsRef.current[fileMetadata.id] = diskFile;
+            }
+          }
+        } catch {}
+      }
+
+      if (!actualFile && fileMetadata.previewUrl) {
+        try {
+          const res = await fetch(fileMetadata.previewUrl);
+          const blob = await res.blob();
+          if (blob && blob.size > 100) {
+            actualFile = new File([blob], fileMetadata.filename, { type: blob.type || 'image/jpeg' });
+            fileObjectsRef.current[fileMetadata.id] = actualFile;
+          }
+        } catch (e) {
+          console.warn("Could not reconstruct file from previewUrl:", e);
+        }
+      }
+
+      // If actualFile is still missing, create a proxy file with filename and rely on previewUrl
+      if (!actualFile) {
+        actualFile = new File([], fileMetadata.filename, { type: 'image/jpeg' });
+      }
+
+      let retryCount = 0;
+
+      while (retryCount <= maxItemRetries && !stopRef.current && !abortCtrl.signal.aborted) {
+        try {
+          if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
+            return false;
+          }
+
+          // Honor shared global provider cooldown so workers NEVER hammer an overloaded or rate-limited endpoint
+          const now = Date.now();
+          if (providerCooldownUntil > now) {
+            await waitRespectingStop(providerCooldownUntil - now);
+          }
+          if (stopRef.current || abortCtrl.signal.aborted) return false;
+
+          setFiles(prev => prev.map(f => f.id === fileMetadata.id ? { ...f, status: retryCount > 0 ? 'retrying' : 'generating', errorMessage: undefined } : f));
+          // Small 30ms yield to let browser paint status cleanly
+          await new Promise(r => setTimeout(r, 30));
+
+          const timeoutPromise = new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Vision analysis timed out")), 95000)
+          );
+
+          // Pass full apiConfig containing all 5 key slots and cancellation signal
+          const result = await Promise.race([
+            generateMetadata(actualFile, settings, apiConfig, providerToUse, fileMetadata.previewUrl, abortCtrl.signal),
+            timeoutPromise
+          ]) as any;
+
+          if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
+            return false;
+          }
+
+          if (!result || !result.title || !String(result.title).trim()) {
+            throw new Error("Invalid vision analysis result");
+          }
+
+          // Success -> reset transient streak smoothly
+          consecutiveTransientHits = 0;
+
+          result.title = enforceStockTitleWordLimits(
+            result.title,
+            settings?.minTitleWords || 7,
+            settings?.maxTitleWords || 15,
+            {
+              filename: actualFile.name,
+              isVector: isVector(fileMetadata),
+              isVideo: isVideo(fileMetadata),
+              category: result.category,
+              keywords: result.keywords
+            }
+          );
+
+          let newFilename = sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settings.filenameFormat || 'exact_title');
+          const extMatch = newFilename.match(/(\.[^/.]+)$/);
+          const extPart = extMatch ? extMatch[1] : `.${fileMetadata.fileType || 'jpg'}`;
+          const stemPart = extMatch ? newFilename.slice(0, -extPart.length) : newFilename;
+          let collisionIdx = 2;
+          while (
+            filesRef.current.some(
+              other => other.id !== fileMetadata.id && (other.filename || '').toLowerCase() === newFilename.toLowerCase()
+            )
+          ) {
+            newFilename = `${stemPart} ${collisionIdx}${extPart}`;
+            collisionIdx++;
+          }
+
+          // Strictly enforce comma-separated tags and unpack any run-on sentences without commas
+          const activeKwStyle = settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed');
+          const sanitizedKwObj = sanitizeStockKeywords(
+            result.keywords || '',
+            result.title,
+            settings?.maxKeywords || 50,
+            settings?.singleWordKeywords,
+            activeKwStyle
+          );
+          const cleanKw = sanitizedKwObj.keywords;
+
+          const updatedMetadata = {
+            ...fileMetadata,
+            ...result,
+            previewUrl: result.previewUrl || fileMetadata.previewUrl,
+            keywords: cleanKw,
+            originalFilename: fileMetadata.originalFilename || fileMetadata.filename,
+            filename: newFilename,
+            status: 'completed' as const,
+            errorMessage: undefined
+          };
+
+          setFiles(prev => prev.map(f => (f.id === fileMetadata.id ? updatedMetadata : f)));
+
+          // Synchronize filesRef.current immediately
+          const fIndex = filesRef.current.findIndex(f => f.id === fileMetadata.id);
+          if (fIndex !== -1) {
+            filesRef.current[fIndex] = updatedMetadata;
+          }
+
+          // Auto Embed & in-place disk write immediately when Auto Embed is enabled OR direct disk handle is connected
+          const currentDir = (fileMetadata as any).parentDirHandle || (actualFile as any)?.parentDirHandle || directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+          const hasDirectDiskHandle = Boolean(currentDir || fileMetadata.handle || fileHandlesRef.current[fileMetadata.id]);
+          if (genOptionsRef.current.autoEmbed || hasDirectDiskHandle) {
+            try {
+              const saveRes = await saveMetadataToLocalFile(fileMetadata.id, updatedMetadata, currentDir, false);
+              if (saveRes) {
+                autoEmbeddedProcessedCount++;
+                lastAutoEmbeddedFilename = saveRes.filename || updatedMetadata.filename;
+                if (saveRes.writtenInPlace) autoEmbeddedDiskCount++;
+                if (saveRes.renamedOnDisk) autoEmbeddedRenamedCount++;
+              }
+            } catch (saveErr) {
+              console.warn("Embed metadata save error:", saveErr);
+            }
+          }
+
+          if (!completedIds.has(fileMetadata.id)) {
+            completedIds.add(fileMetadata.id);
+            setProgress(prev => ({ ...prev, current: completedIds.size }));
+          }
+
+          // Respectful pacing delay between files to stay cleanly inside provider rate limits
+          await waitRespectingStop(interItemDelayMs);
+          return true;
+        } catch (error: any) {
+          if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
+            return false;
+          }
+          const errStr = String(error?.message || error || '');
+          const errLower = errStr.toLowerCase();
+          const isPermanentAuth = isPermanentAuthFailure(errStr);
+          const isRateLimit =
+            errLower.includes('429') ||
+            errLower.includes('rate') ||
+            errLower.includes('limit') ||
+            errLower.includes('quota') ||
+            errLower.includes('resource_exhausted') ||
+            errLower.includes('overloaded') ||
+            errLower.includes('temporarily') ||
+            errLower.includes('busy');
+
+          if (!isPermanentAuth && retryCount < maxItemRetries && !stopRef.current && !abortCtrl.signal.aborted) {
+            retryCount++;
+            consecutiveTransientHits = Math.min(6, consecutiveTransientHits + 1);
+            const backoffSchedule = isRateLimit
+              ? [3500, 6500, 10000, 14000, 18000, 22000]
+              : [2000, 4000, 7000, 10000, 14000, 18000];
+            const baseWait = backoffSchedule[Math.min(retryCount - 1, backoffSchedule.length - 1)];
+            const jitter = Math.floor(Math.random() * 900);
+            const waitMs = baseWait + jitter;
+            // Apply shared cooldown so no other worker hits the provider during backoff
+            providerCooldownUntil = Math.max(providerCooldownUntil, Date.now() + waitMs);
+
+            setFiles(prev => prev.map(f => f.id === fileMetadata.id ? { ...f, status: 'retrying', errorMessage: undefined } : f));
+            await waitRespectingStop(waitMs);
+            continue;
+          }
+
+          console.warn(`[Batch Engine] Vision AI failed after retries for ${fileMetadata.filename}:`, errStr);
+          const errorUpdated: StockMetadata = {
+            ...fileMetadata,
+            status: 'error',
+            errorMessage: errStr || 'AI Vision analysis failed. Click Retry.'
+          };
+          setFiles(prev => prev.map(f => (f.id === fileMetadata.id ? errorUpdated : f)));
+          const fIndex = filesRef.current.findIndex(f => f.id === fileMetadata.id);
+          if (fIndex !== -1) {
+            filesRef.current[fIndex] = errorUpdated;
+          }
+          return false;
+        }
+      }
+      return false;
+    };
+
     const processNext = async () => {
       while (!stopRef.current && !abortCtrl.signal.aborted && pendingQueueRef.current.length > 0) {
-        // If system is paused due to rate limit, wait
+        // If system is paused due to user pause, wait
         while (isPausedRef.current && !stopRef.current && !abortCtrl.signal.aborted) {
           await new Promise(resolve => setTimeout(resolve, 400));
         }
-
         if (stopRef.current || abortCtrl.signal.aborted) break;
 
         const fileMetadata = pendingQueueRef.current.shift();
         if (!fileMetadata) break;
-        
-        // Check if file still exists in the list (wasn't deleted/cleared)
-        if (!filesRef.current.some(f => f.id === fileMetadata.id)) {
-          continue;
-        }
 
-        let actualFile = fileObjectsRef.current[fileMetadata.id] || fileObjects[fileMetadata.id];
-        
-        if (!actualFile && (fileMetadata.handle || fileHandlesRef.current[fileMetadata.id])) {
-          try {
-            const h = fileMetadata.handle || fileHandlesRef.current[fileMetadata.id];
-            if (typeof h?.getFile === 'function') {
-              actualFile = await h.getFile();
-              fileObjectsRef.current[fileMetadata.id] = actualFile;
-            }
-          } catch (hErr) {
-            console.warn("Could not get file from handle:", hErr);
-          }
-        }
-
-        const currentActiveDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-        if ((!actualFile || actualFile.size === 0) && currentActiveDir) {
-          try {
-            const h = await currentActiveDir.getFileHandle(fileMetadata.originalFilename || fileMetadata.filename);
-            if (h && typeof h.getFile === 'function') {
-              const diskFile = await h.getFile();
-              if (diskFile && diskFile.size > 0) {
-                actualFile = diskFile;
-                fileObjectsRef.current[fileMetadata.id] = diskFile;
-              }
-            }
-          } catch {}
-        }
-
-        if (!actualFile && fileMetadata.previewUrl) {
-          try {
-            const res = await fetch(fileMetadata.previewUrl);
-            const blob = await res.blob();
-            if (blob && blob.size > 100) {
-              actualFile = new File([blob], fileMetadata.filename, { type: blob.type || 'image/jpeg' });
-              fileObjectsRef.current[fileMetadata.id] = actualFile;
-            }
-          } catch (e) {
-            console.warn("Could not reconstruct file from previewUrl:", e);
-          }
-        }
-
-        // If actualFile is still missing, create a proxy file with filename and rely on previewUrl
-        if (!actualFile) {
-          actualFile = new File([], fileMetadata.filename, { type: 'image/jpeg' });
-        }
-
-        let retryCount = 0;
-        const maxRetries = 3;
-
-        while (retryCount <= maxRetries && !stopRef.current && !abortCtrl.signal.aborted) {
-          try {
-            if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
-              break;
-            }
-
-            setFiles(prev => prev.map(f => f.id === fileMetadata.id ? { ...f, status: 'generating', errorMessage: undefined } : f));
-            // Small 30ms yield to let browser paint 'generating' state cleanly
-            await new Promise(r => setTimeout(r, 30));
-
-            const timeoutPromise = new Promise((_, reject) => 
-              setTimeout(() => reject(new Error("Vision analysis timed out")), 65000)
-            );
-            
-            // Pass full apiConfig containing all 5 key slots and cancellation signal
-            const result = await Promise.race([
-              generateMetadata(actualFile, settings, apiConfig, providerToUse, fileMetadata.previewUrl, abortCtrl.signal),
-              timeoutPromise
-            ]) as any;
-
-            if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
-              break;
-            }
-
-            if (!result || !result.title || !String(result.title).trim()) {
-              throw new Error("Invalid vision analysis result");
-            }
-            
-            result.title = enforceStockTitleWordLimits(
-              result.title,
-              settings?.minTitleWords || 7,
-              settings?.maxTitleWords || 15,
-              {
-                filename: actualFile.name,
-                isVector: isVector(fileMetadata),
-                isVideo: isVideo(fileMetadata),
-                category: result.category,
-                keywords: result.keywords
-              }
-            );
-
-            let newFilename = sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settings.filenameFormat || 'exact_title');
-            const extMatch = newFilename.match(/(\.[^/.]+)$/);
-            const extPart = extMatch ? extMatch[1] : `.${fileMetadata.fileType || 'jpg'}`;
-            const stemPart = extMatch ? newFilename.slice(0, -extPart.length) : newFilename;
-            let collisionIdx = 2;
-            while (
-              filesRef.current.some(
-                other => other.id !== fileMetadata.id && (other.filename || '').toLowerCase() === newFilename.toLowerCase()
-              )
-            ) {
-              newFilename = `${stemPart} ${collisionIdx}${extPart}`;
-              collisionIdx++;
-            }
-            
-            // Strictly enforce comma-separated tags and unpack any run-on sentences without commas
-            const activeKwStyle = settings?.keywordStyle || (settings?.singleWordKeywords ? 'single' : 'mixed');
-            const sanitizedKwObj = sanitizeStockKeywords(
-              result.keywords || '',
-              result.title,
-              settings?.maxKeywords || 50,
-              settings?.singleWordKeywords,
-              activeKwStyle
-            );
-            const cleanKw = sanitizedKwObj.keywords;
-
-            const updatedMetadata = { 
-              ...fileMetadata, 
-              ...result, 
-              previewUrl: result.previewUrl || fileMetadata.previewUrl,
-              keywords: cleanKw,
-              originalFilename: fileMetadata.originalFilename || fileMetadata.filename,
-              filename: newFilename,
-              status: 'completed' as const,
-              errorMessage: undefined
-            };
-
-            setFiles(prev => prev.map(f => (f.id === fileMetadata.id ? updatedMetadata : f)));
-
-            // Synchronize filesRef.current immediately
-            const fIndex = filesRef.current.findIndex(f => f.id === fileMetadata.id);
-            if (fIndex !== -1) {
-              filesRef.current[fIndex] = updatedMetadata;
-            }
-
-            // Auto Embed & in-place disk write immediately when Auto Embed is enabled OR direct disk handle is connected
-            const currentDir = (fileMetadata as any).parentDirHandle || (actualFile as any)?.parentDirHandle || directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-            const hasDirectDiskHandle = Boolean(currentDir || fileMetadata.handle || fileHandlesRef.current[fileMetadata.id]);
-            if (genOptionsRef.current.autoEmbed || hasDirectDiskHandle) {
-              try {
-                const saveRes = await saveMetadataToLocalFile(fileMetadata.id, updatedMetadata, currentDir, false);
-                if (saveRes) {
-                  autoEmbeddedProcessedCount++;
-                  lastAutoEmbeddedFilename = saveRes.filename || updatedMetadata.filename;
-                  if (saveRes.writtenInPlace) autoEmbeddedDiskCount++;
-                  if (saveRes.renamedOnDisk) autoEmbeddedRenamedCount++;
-                }
-              } catch (saveErr) {
-                console.warn("Embed metadata save error:", saveErr);
-              }
-            }
-
-            setProgress(prev => ({ ...prev, current: prev.current + 1 }));
-
-            // Respectful pacing delay between files (250ms) to stay within API rate limits cleanly
-            await new Promise(r => setTimeout(r, 250));
-            break; // Success, exit retry loop
-          } catch (error: any) {
-            if (stopRef.current || abortCtrl.signal.aborted || !filesRef.current.some(f => f.id === fileMetadata.id)) {
-              break;
-            }
-            const errStr = String(error?.message || error || '');
-            const isRateLimit = errStr.includes('429') || errStr.includes('quota') || errStr.includes('RESOURCE_EXHAUSTED') || errStr.includes('rate');
-            if (retryCount < (isRateLimit ? 3 : maxRetries) && !stopRef.current && !abortCtrl.signal.aborted) {
-              retryCount++;
-              setFiles(prev => prev.map(f => f.id === fileMetadata.id ? { ...f, status: 'generating', errorMessage: undefined } : f));
-              await new Promise(r => setTimeout(r, isRateLimit ? 3000 : 1000));
-              continue; // Retry AI analysis
-            }
-            console.warn(`[Batch Engine] Vision AI failed after retries for ${fileMetadata.filename}:`, errStr);
-            const errorUpdated: StockMetadata = {
-              ...fileMetadata,
-              status: 'error',
-              errorMessage: errStr || 'AI Vision analysis failed. Click Retry.'
-            };
-            setFiles(prev => prev.map(f => (f.id === fileMetadata.id ? errorUpdated : f)));
-            const fIndex = filesRef.current.findIndex(f => f.id === fileMetadata.id);
-            if (fIndex !== -1) {
-              filesRef.current[fIndex] = errorUpdated;
-            }
-            setProgress(prev => ({ ...prev, current: prev.current + 1 }));
-            break;
-          }
-        }
+        await processSingleQueueItem(fileMetadata, 5, baseInterRequestDelayMs);
       }
     };
 
     try {
       const workers = Array.from({ length: concurrency }, (_, i) => {
         if (i > 0) {
-          return new Promise(resolve => setTimeout(resolve, i * 450)).then(() => processNext());
+          return new Promise(resolve => setTimeout(resolve, i * 650)).then(() => processNext());
         }
         return processNext();
       });
       await Promise.all(workers);
+
+      // ZERO-ERROR AUTO-RECOVERY SWEEP:
+      // If any file still failed during Pass 1 due to transient rate-limit / NetworkError spikes,
+      // wait briefly for the provider window to cool down and automatically retry ONLY those failed files serially (up to 2 sweeps)!
+      for (let sweep = 1; sweep <= 2; sweep++) {
+        if (stopRef.current || abortCtrl.signal.aborted) break;
+        const failedRecoveryList = filesRef.current.filter(
+          f => pendingBatchIdSet.has(f.id) && f.status === 'error' && !isPermanentAuthFailure(f.errorMessage || '')
+        );
+        if (failedRecoveryList.length === 0) break;
+
+        showNotification(
+          `🔄 ${failedRecoveryList.length}টি ফাইলে অস্থায়ী নেটওয়ার্ক/রেট-লিমিট এসেছিল—অটোমেটিক রিকভারি চলছে (০ এরর মোড)...`,
+          'info'
+        );
+        // Calm 4.5s cooldown before recovery pass so rate-limit bucket refills cleanly
+        await waitRespectingStop(4500 * sweep);
+        if (stopRef.current || abortCtrl.signal.aborted) break;
+
+        for (const failedItem of failedRecoveryList) {
+          if (stopRef.current || abortCtrl.signal.aborted) break;
+          while (isPausedRef.current && !stopRef.current && !abortCtrl.signal.aborted) {
+            await new Promise(resolve => setTimeout(resolve, 400));
+          }
+          if (stopRef.current || abortCtrl.signal.aborted) break;
+          await processSingleQueueItem(failedItem, 4, 1500);
+        }
+      }
     } catch (err) {
       console.error("Batch processing error:", err);
     } finally {
@@ -3619,7 +3715,12 @@ export default function App() {
       }, 2400);
     }
 
-    showNotification("✓ Bulk metadata generation finished! Click 'Undo' (Ctrl+Z) anytime to revert changes.", "success");
+    const remainingErrors = finalFiles.filter(f => pendingBatchIdSet.has(f.id) && f.status === 'error').length;
+    if (remainingErrors === 0) {
+      showNotification(`✓ ১০০% সফল! সব ${pendingFiles.length}টি ফাইলের মেটাডাটা ০ এররে তৈরি সম্পন্ন হয়েছে!`, "success");
+    } else {
+      showNotification(`⚠️ ${pendingFiles.length - remainingErrors}টি ফাইল সফল হয়েছে, ${remainingErrors}টি ফাইলে API কী বা সার্ভার সমস্যা ছিল।`, "error");
+    }
   };
 
   const handleTestConnection = async (provider: keyof ApiConfig, index: number): Promise<{ success: boolean; message?: string }> => {
