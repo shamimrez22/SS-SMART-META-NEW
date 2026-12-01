@@ -2915,24 +2915,21 @@ export default function App() {
 
     pushUndoSnapshot(`Regenerate "${fileMetadata.filename}"`, filesRef.current);
 
-    let providerToUse: keyof ApiConfig = (activeKey?.provider as keyof ApiConfig) || 'gemini';
-    const activeKeyIdx = (activeKey && typeof activeKey.index === 'number') ? activeKey.index : 0;
-    let currentKey = (apiConfig?.[providerToUse]?.[activeKeyIdx] || '').trim();
-    if (!currentKey) {
-      const inProvider = (apiConfig?.[providerToUse] || []).find((k: string) => k && k.trim());
-      if (inProvider) currentKey = inProvider.trim();
-    }
-
-    if (currentKey.startsWith('AIza')) {
-      providerToUse = 'gemini';
-    } else if (currentKey.startsWith('gsk_')) {
-      providerToUse = 'groq';
-    } else if (/^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i.test(currentKey)) {
-      providerToUse = 'zai';
-    }
-
-    if (providerToUse !== 'groq' && providerToUse !== 'mistral' && providerToUse !== 'zai') {
-      providerToUse = 'gemini';
+    const providerToUse: keyof ApiConfig =
+      activeKey?.provider === 'groq' || activeKey?.provider === 'mistral' || activeKey?.provider === 'zai' || activeKey?.provider === 'gemini'
+        ? activeKey.provider
+        : 'gemini';
+    const providerDisplayNames: Record<keyof ApiConfig, string> = {
+      gemini: 'Gemini',
+      groq: 'Groq',
+      mistral: 'Mistral',
+      zai: 'Z.AI (Free GLM)'
+    };
+    const configuredKeysForProvider = (apiConfig?.[providerToUse] || []).filter((k: string) => k && k.trim() !== '');
+    if (providerToUse !== 'gemini' && configuredKeysForProvider.length === 0) {
+      showNotification(`⚠️ ${providerDisplayNames[providerToUse]}-এর কোনো API Key যুক্ত নেই! "Manage Keys" থেকে ${providerDisplayNames[providerToUse]} key দিন।`, 'error');
+      setIsManageKeysOpen(true);
+      return;
     }
 
     let actualFile = fileObjectsRef.current[id] || fileObjects[id];
@@ -3113,24 +3110,21 @@ export default function App() {
 
     pushUndoSnapshot(`Bulk Metadata Generation`, allCurrentFiles);
 
-    let providerToUse: keyof ApiConfig = (activeKey?.provider as keyof ApiConfig) || 'gemini';
-    const activeKeyIdx = (activeKey && typeof activeKey.index === 'number') ? activeKey.index : 0;
-    let currentKey = (apiConfig?.[providerToUse]?.[activeKeyIdx] || '').trim();
-    if (!currentKey) {
-      const inProvider = (apiConfig?.[providerToUse] || []).find((k: string) => k && k.trim());
-      if (inProvider) currentKey = inProvider.trim();
-    }
-
-    if (currentKey.startsWith('AIza')) {
-      providerToUse = 'gemini';
-    } else if (currentKey.startsWith('gsk_')) {
-      providerToUse = 'groq';
-    } else if (/^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i.test(currentKey)) {
-      providerToUse = 'zai';
-    }
-
-    if (providerToUse !== 'groq' && providerToUse !== 'mistral' && providerToUse !== 'zai') {
-      providerToUse = 'gemini';
+    const providerToUse: keyof ApiConfig =
+      activeKey?.provider === 'groq' || activeKey?.provider === 'mistral' || activeKey?.provider === 'zai' || activeKey?.provider === 'gemini'
+        ? activeKey.provider
+        : 'gemini';
+    const providerDisplayNames: Record<keyof ApiConfig, string> = {
+      gemini: 'Gemini',
+      groq: 'Groq',
+      mistral: 'Mistral',
+      zai: 'Z.AI (Free GLM)'
+    };
+    const configuredKeysForProvider = (apiConfig?.[providerToUse] || []).filter((k: string) => k && k.trim() !== '');
+    if (providerToUse !== 'gemini' && configuredKeysForProvider.length === 0) {
+      showNotification(`⚠️ ${providerDisplayNames[providerToUse]}-এর কোনো API Key যুক্ত নেই! "Manage Keys" থেকে ${providerDisplayNames[providerToUse]} key দিন।`, 'error');
+      setIsManageKeysOpen(true);
+      return;
     }
 
     setIsGenerating(true);
@@ -3139,7 +3133,7 @@ export default function App() {
     generationAbortControllerRef.current = abortCtrl;
     pendingQueueRef.current = [...pendingFiles];
     setProgress({ current: 0, total: pendingFiles.length });
-    showNotification(`🚀 মেটাডাটা তৈরি শুরু হয়েছে (${pendingFiles.length}টি ফাইল)...`, 'info');
+    showNotification(`🚀 ${providerDisplayNames[providerToUse]} দিয়ে মেটাডাটা তৈরি শুরু হয়েছে (${pendingFiles.length}টি ফাইল)...`, 'info');
 
     // Multi-worker processing with safe rate-limit pacing so Vision AI processes each image cleanly without 429 quota exhaustion
     const userMaxConcurrency = Math.max(1, Math.min(2, Number(settings?.concurrency) || 2));

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Key, 
   X, 
@@ -51,6 +51,13 @@ export const ManageKeysModal: React.FC<ManageKeysModalProps> = ({
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
   const [isTestingInputKey, setIsTestingInputKey] = useState(false);
   const [inputKeyStatus, setInputKeyStatus] = useState<'idle' | 'connected' | 'failed'>('idle');
+
+  useEffect(() => {
+    if (isOpen && activeKey?.provider) {
+      setSelectedProvider(activeKey.provider);
+      setInputKeyStatus('idle');
+    }
+  }, [isOpen, activeKey?.provider]);
 
   // Track which slots have TICK MARKS (all 5 slots can be given tick marks simultaneously!)
   const [tickedSlots, setTickedSlots] = useState<Record<string, boolean>>(() => {

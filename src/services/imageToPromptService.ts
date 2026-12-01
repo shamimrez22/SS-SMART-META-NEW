@@ -61,6 +61,7 @@ export interface PromptGenOptions {
     mistral?: string[];
     zai?: string[];
   };
+  activeProvider?: 'gemini' | 'groq' | 'mistral' | 'zai';
   modelName?: string;
   turboSpeed?: boolean; // Ultra-fast compression & latency reduction
 }
@@ -240,14 +241,17 @@ export async function generateDetailedPromptsFromImage(options: PromptGenOptions
     detailLevel = "hyper_detailed",
     customInstructions = "",
     apiConfig,
+    activeProvider = "gemini",
     apiKey,
     modelName = "gemini-2.5-flash",
     turboSpeed = true,
   } = options;
 
-  // 1. Resolve API Key - prioritize server-side Gemini or user's Gemini key configured in metadata settings
+  // 1. Resolve API Key for selected provider
   const geminiKey = resolveGeminiApiKey({ apiKey, apiConfig });
-  const groqKey = apiConfig?.groq?.find((k) => k && k.trim() !== "");
+  const groqKey = apiConfig?.groq?.find((k) => k && k.trim() !== "")?.trim();
+  const mistralKey = apiConfig?.mistral?.find((k) => k && k.trim() !== "")?.trim();
+  const zaiKey = apiConfig?.zai?.find((k) => k && k.trim() !== "")?.trim();
 
   // 2. Prepare Image with fast resize
   const prepared = await prepareFastImagePayload(image, turboSpeed);
@@ -299,9 +303,97 @@ Return valid JSON with this exact structure:
   }
 }`;
 
-  // 4. Call server-side Gemini route (uses optional user keys + server GEMINI_API_KEY fallback)
+  const runOpenAiCompatiblePrompt = async (
+    prov: "groq" | "mistral" | "zai",
+    key: string
+  ): Promise<ImagePromptResult> => {
+    const url =
+      prov === "groq"
+        ? "https://api.groq.com/openai/v1/chat/completions"
+        : prov === "zai"
+          ? "https://api.z.ai/api/paas/v4/chat/completions"
+          : "https://api.mistral.ai/v1/chat/completions";
+    const model =
+      prov === "groq"
+        ? "meta-llama/llama-4-scout-17b-16e-instruct"
+        : prov === "zai"
+          ? "glm-4.6v-flash"
+          : "pixtral-12b-2409";
+
+    const payload: Record<string, any> = {
+      model,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: systemInstruction },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:${prepared.mimeType};base64,${prepared.base64Data}`,
+              },
+            },
+          ],
+        },
+      ],
+      temperature: 0.3,
+      max_tokens: 1400,
+    };
+    if (prov === "groq") {
+      payload.response_format = { type: "json_object" };
+    } else if (prov === "zai") {
+      payload.thinking = { type: "disabled" };
+    }
+
+    let response = await fetch("/api/ai-proxy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, apiKey: key, body: payload }),
+    });
+    const proxyCt = response.headers.get("content-type") || "";
+    if (response.status === 404 || response.status === 405 || !proxyCt.includes("application/json")) {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      throw new Error(errData?.error?.message || `${prov.toUpperCase()} API Error (${response.status})`);
+    }
+    const data = await response.json();
+    const rawContent = data.choices?.[0]?.message?.content;
+    if (!rawContent) {
+      throw new Error(`Empty response from ${prov.toUpperCase()}`);
+    }
+    const cleaned = String(rawContent).replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    const parsed = JSON.parse(cleanJsonText(cleaned)) as ImagePromptResult;
+    return sanitizePromptResult(parsed, prepared.aspectRatio);
+  };
+
+  // 4. Strictly execute the user's selected provider
+  if (activeProvider === "groq") {
+    if (!groqKey) throw new Error("No Groq API key configured! Add your Groq key in Manage Keys.");
+    return await runOpenAiCompatiblePrompt("groq", groqKey);
+  }
+  if (activeProvider === "mistral") {
+    if (!mistralKey) throw new Error("No Mistral API key configured! Add your Mistral key in Manage Keys.");
+    return await runOpenAiCompatiblePrompt("mistral", mistralKey);
+  }
+  if (activeProvider === "zai") {
+    if (!zaiKey) throw new Error("No Z.AI API key configured! Add your Z.AI key in Manage Keys.");
+    return await runOpenAiCompatiblePrompt("zai", zaiKey);
+  }
+
+  // 5. Gemini provider route (server-side route with optional browser-direct fallback)
+  const allUserKeys = (apiConfig?.gemini || []).map((k) => k?.trim()).filter(Boolean);
+  let lastGeminiErr = "Unable to generate image prompts with Gemini. Please verify your Gemini API key.";
   try {
-    const allUserKeys = (apiConfig?.gemini || []).map((k) => k?.trim()).filter(Boolean);
     const srvRes = await fetch("/api/image-to-prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -316,60 +408,19 @@ Return valid JSON with this exact structure:
         modelName
       })
     });
-    if (srvRes.ok) {
+    const ct = srvRes.headers.get("content-type") || "";
+    if (srvRes.ok && ct.includes("application/json")) {
       const srvData = await srvRes.json();
       if (srvData.success && srvData.result) {
         return sanitizePromptResult(srvData.result, prepared.aspectRatio);
       }
+      if (srvData.error) lastGeminiErr = srvData.error;
     }
-  } catch (srvErr) {
-    console.warn("Server image-to-prompt error:", srvErr);
+  } catch (srvErr: any) {
+    lastGeminiErr = srvErr?.message || lastGeminiErr;
   }
 
-  // 5. Fallback to Groq Vision if configured
-  if (groqKey) {
-    try {
-      const response = await fetch("/api/ai-proxy", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: "https://api.groq.com/openai/v1/chat/completions",
-          apiKey: groqKey,
-          body: {
-            model: "meta-llama/llama-4-scout-17b-16e-instruct",
-            messages: [
-              {
-                role: "user",
-                content: [
-                  { type: "text", text: systemInstruction },
-                  {
-                    type: "image_url",
-                    image_url: {
-                      url: `data:${prepared.mimeType};base64,${prepared.base64Data}`,
-                    },
-                  },
-                ],
-              },
-            ],
-            response_format: { type: "json_object" },
-          },
-        }),
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(cleanJsonText(content)) as ImagePromptResult;
-          return sanitizePromptResult(parsed, prepared.aspectRatio);
-        }
-      }
-    } catch (groqErr) {
-      console.warn("Groq vision fallback error:", groqErr);
-    }
-  }
-
-  throw new Error("Unable to generate image prompts. Please verify your API key and network connection.");
+  throw new Error(lastGeminiErr);
 }
 
 /**

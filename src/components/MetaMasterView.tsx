@@ -869,14 +869,34 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             </select>
           </div>
 
-          {/* API Key Status */}
-          <div className={cn("flex items-center gap-1.5 text-xs", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-teal-200"))}>
-            <span>API Key:</span>
-            <span className="flex items-center gap-1 text-[#22c55e] font-medium">
-              <span className="w-2.5 h-2.5 bg-[#22c55e] rounded-xs inline-block" />
-              Ready
-            </span>
-          </div>
+          {/* API Key Status (Live for Selected Provider) */}
+          {(() => {
+            const prov = activeKey.provider || 'gemini';
+            const provKeys = (apiConfig[prov] || []).filter(k => k && k.trim() !== '');
+            const provShortName = prov === 'zai' ? 'Z.AI' : prov === 'groq' ? 'Groq' : prov === 'mistral' ? 'Mistral' : 'Gemini';
+            const hasKey = provKeys.length > 0;
+            return (
+              <div className={cn("flex items-center gap-1.5 text-xs", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-teal-200"))}>
+                <span>API Key:</span>
+                {hasKey ? (
+                  <span className="flex items-center gap-1 text-[#22c55e] font-medium">
+                    <span className="w-2.5 h-2.5 bg-[#22c55e] rounded-xs inline-block" />
+                    {provShortName} ({provKeys.length})
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => (setIsManageKeysOpen ? setIsManageKeysOpen(true) : setIsSettingsOpen(true))}
+                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300 font-medium cursor-pointer underline decoration-dotted"
+                    title={`Click to add your ${provShortName} API key`}
+                  >
+                    <span className="w-2.5 h-2.5 bg-amber-400 rounded-xs inline-block" />
+                    {prov === 'gemini' ? 'Default' : `Add ${provShortName} Key`}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           {/* Manage Keys */}
           <button 

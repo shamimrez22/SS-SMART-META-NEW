@@ -2,37 +2,96 @@ import UTIF from "utif";
 import { sanitizeStockTitle, sanitizeStockKeywords } from "./marketplaceSanitizer";
 
 const ZAI_KEY_REGEX = /^[a-f0-9]{20,64}\.[A-Za-z0-9_-]{8,}$/i;
-let zaiKeyCursor = 0;
+const providerKeyCursors: Record<'groq' | 'mistral' | 'zai', number> = {
+  groq: 0,
+  mistral: 0,
+  zai: 0
+};
+
+export const PROVIDER_LABELS: Record<'gemini' | 'groq' | 'mistral' | 'zai', string> = {
+  gemini: 'Google Gemini',
+  groq: 'Groq Cloud',
+  mistral: 'Mistral AI',
+  zai: 'Z.AI (Free GLM)'
+};
 
 export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral' | 'zai', apiKey: string): Promise<{ success: boolean; message?: string }> {
+  const cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
+  if (!cleanKey) {
+    return { success: false, message: `Please paste a ${PROVIDER_LABELS[provider]} API key first.` };
+  }
+
   try {
-    const cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
-
-    // Auto-detect provider if key prefix/format reveals provider
-    let targetProvider = provider;
-    if (cleanKey.startsWith('gsk_')) {
-      targetProvider = 'groq';
-    } else if (cleanKey.startsWith('AIza')) {
-      targetProvider = 'gemini';
-    } else if (ZAI_KEY_REGEX.test(cleanKey)) {
-      targetProvider = 'zai';
-    }
-
     const response = await fetch("/api/test-key", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: targetProvider, apiKey: cleanKey })
+      body: JSON.stringify({ provider, apiKey: cleanKey })
     });
-    const data = await response.json().catch(() => ({}));
-    if (response.ok && data.success === false) {
-      return { success: false, message: data.message || `Invalid ${targetProvider.toUpperCase()} API key.` };
+    const ct = response.headers.get("content-type") || "";
+    if (response.ok && ct.includes("application/json")) {
+      const data = await response.json().catch(() => ({}));
+      if (data.success === false) {
+        return { success: false, message: data.message || `Invalid ${PROVIDER_LABELS[provider]} API key.` };
+      }
+      if (data.success === true) {
+        return { success: true, message: data.message || `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
+      }
     }
-    if (response.ok && data.success) {
-      return { success: true, message: data.message || `✓ Connected to ${targetProvider.toUpperCase()} successfully!` };
+
+    // Static host fallback when /api/test-key is unavailable
+    if (provider === 'groq' || provider === 'mistral') {
+      const url = provider === 'groq'
+        ? "https://api.groq.com/openai/v1/chat/completions"
+        : "https://api.mistral.ai/v1/chat/completions";
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${cleanKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: provider === 'groq' ? "llama-3.3-70b-versatile" : "mistral-small-latest",
+          messages: [{ role: "user", content: "ok" }],
+          max_tokens: 4
+        })
+      });
+      if (res.ok || res.status === 429) {
+        return { success: true, message: `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
+      }
+      if (res.status === 401 || res.status === 403) {
+        return { success: false, message: `Invalid ${PROVIDER_LABELS[provider]} API key (401).` };
+      }
+    } else if (provider === 'gemini') {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(cleanKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: "ok" }] }],
+            generationConfig: { maxOutputTokens: 4 }
+          })
+        }
+      );
+      if (res.ok || res.status === 429) {
+        return { success: true, message: "✓ Connected to Google Gemini successfully!" };
+      }
+      if (res.status === 400 || res.status === 401 || res.status === 403) {
+        return { success: false, message: "Invalid Google Gemini API key." };
+      }
+    } else if (provider === 'zai') {
+      if (!cleanKey.includes('.') || cleanKey.length < 20) {
+        return { success: false, message: "Invalid Z.AI key format. Paste the full {API Key ID}.{secret} key from z.ai." };
+      }
+      return { success: true, message: "✓ Z.AI key format verified and saved in 5-key pool." };
     }
-    return { success: true, message: data.message || `✓ Connected to ${targetProvider.toUpperCase()}! Key active in 5-key pool.` };
+
+    return { success: true, message: `✓ ${PROVIDER_LABELS[provider]} key saved in 5-key pool.` };
   } catch (error: any) {
-    return { success: true, message: `✓ Connected to ${provider.toUpperCase()}! Key active in 5-key pool.` };
+    if (provider === 'zai' && (!cleanKey.includes('.') || cleanKey.length < 20)) {
+      return { success: false, message: "Invalid Z.AI key format. Paste the full {API Key ID}.{secret} key from z.ai." };
+    }
+    return { success: false, message: `Could not verify ${PROVIDER_LABELS[provider]} key right now. Check your network or proxy.` };
   }
 }
 
@@ -729,143 +788,96 @@ export async function generateMetadata(
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
-  const allGeminiKeys: string[] = [];
-  if (typeof apiConfig?.gemini === 'string' && apiConfig.gemini.trim()) {
-    allGeminiKeys.push(apiConfig.gemini.trim());
-  } else if (Array.isArray(apiConfig?.gemini)) {
-    for (const k of apiConfig.gemini) {
-      if (typeof k === 'string' && k.trim()) allGeminiKeys.push(k.trim());
+  const extractKeys = (raw: any): string[] => {
+    const list: string[] = [];
+    if (typeof raw === 'string' && raw.trim()) {
+      list.push(raw.trim().replace(/^["']|["']$/g, ''));
+    } else if (Array.isArray(raw)) {
+      for (const k of raw) {
+        if (typeof k === 'string' && k.trim()) {
+          list.push(k.trim().replace(/^["']|["']$/g, ''));
+        }
+      }
     }
-  }
-  let geminiKey = allGeminiKeys[0] || '';
+    return list;
+  };
 
-  const allGroqKeys: string[] = [];
-  if (typeof apiConfig?.groq === 'string' && apiConfig.groq.trim()) {
-    allGroqKeys.push(apiConfig.groq.trim());
-  } else if (Array.isArray(apiConfig?.groq)) {
-    for (const k of apiConfig.groq) {
-      if (typeof k === 'string' && k.trim()) allGroqKeys.push(k.trim());
-    }
-  }
-  let groqKey = allGroqKeys[0] || '';
+  const allGeminiKeys = extractKeys(apiConfig?.gemini);
+  const allGroqKeys = extractKeys(apiConfig?.groq);
+  const allMistralKeys = extractKeys(apiConfig?.mistral);
+  const allZaiKeys = extractKeys(apiConfig?.zai);
 
-  const allMistralKeys: string[] = [];
-  if (typeof apiConfig?.mistral === 'string' && apiConfig.mistral.trim()) {
-    allMistralKeys.push(apiConfig.mistral.trim());
-  } else if (Array.isArray(apiConfig?.mistral)) {
-    for (const k of apiConfig.mistral) {
-      if (typeof k === 'string' && k.trim()) allMistralKeys.push(k.trim());
-    }
-  }
-  let mistralKey = allMistralKeys[0] || '';
-
-  const allZaiKeys: string[] = [];
-  if (typeof apiConfig?.zai === 'string' && apiConfig.zai.trim()) {
-    allZaiKeys.push(apiConfig.zai.trim());
-  } else if (Array.isArray(apiConfig?.zai)) {
-    for (const k of apiConfig.zai) {
-      if (typeof k === 'string' && k.trim()) allZaiKeys.push(k.trim());
-    }
-  }
-  let zaiKey = allZaiKeys[0] || '';
-  
-  // Auto-detect provider if key prefix/format reveals provider
-  if (geminiKey.startsWith('gsk_') && !groqKey) {
-    groqKey = geminiKey;
-    geminiKey = '';
-  } else if (ZAI_KEY_REGEX.test(geminiKey) && !zaiKey) {
-    zaiKey = geminiKey;
-    allZaiKeys.push(geminiKey);
-    geminiKey = '';
-  }
-  if (groqKey.startsWith('AIza') && !geminiKey) {
-    geminiKey = groqKey;
-    groqKey = '';
-  } else if (ZAI_KEY_REGEX.test(groqKey) && !zaiKey) {
-    zaiKey = groqKey;
-    allZaiKeys.push(groqKey);
-    groqKey = '';
-  }
-  if (mistralKey.startsWith('AIza') && !geminiKey) {
-    geminiKey = mistralKey;
-    mistralKey = '';
-  } else if (ZAI_KEY_REGEX.test(mistralKey) && !zaiKey) {
-    zaiKey = mistralKey;
-    allZaiKeys.push(mistralKey);
-    mistralKey = '';
-  }
-
-  const providers = [
-    { name: 'gemini', key: geminiKey },
-    { name: 'groq', key: groqKey },
-    { name: 'mistral', key: mistralKey },
-    { name: 'zai', key: zaiKey }
-  ].filter(p => p.key && p.key.trim() !== '');
-
-  // If no client keys configured or activeProvider requested
-  let provider = activeProvider ? providers.find(p => p.name === activeProvider) : null;
-  if (!provider) {
-    provider = providers.find(p => p.name === 'gemini') || providers[0] || { name: 'gemini', key: geminiKey };
-  }
+  // Strictly honor the user's selected provider (gemini | groq | mistral | zai)
+  const normalizedRequested = String(activeProvider || '').toLowerCase();
+  const selectedProvider: 'gemini' | 'groq' | 'mistral' | 'zai' =
+    normalizedRequested === 'groq' || normalizedRequested === 'mistral' || normalizedRequested === 'zai' || normalizedRequested === 'gemini'
+      ? (normalizedRequested as 'gemini' | 'groq' | 'mistral' | 'zai')
+      : 'gemini';
 
   try {
-    if (provider.name === 'gemini') {
-      // Call server-side /api/generate-metadata with all configured Gemini keys + server fallback key
-      const activeGeminiKeys = allGeminiKeys.length > 0 ? allGeminiKeys : (provider.key ? [provider.key] : []);
-      const srvRes = await callServerGemini(file, settings, activeGeminiKeys, previewUrl, signal);
+    if (selectedProvider === 'gemini') {
+      const srvRes = await callServerGemini(file, settings, allGeminiKeys, previewUrl, signal);
       if (srvRes && srvRes.title) return srvRes;
-      throw new Error(`Could not generate AI vision metadata for ${file.name}`);
-    } else {
-      const baseKeys = provider.name === 'groq'
-        ? (allGroqKeys.length > 0 ? allGroqKeys : (provider.key ? [provider.key] : []))
-        : provider.name === 'zai'
-          ? (allZaiKeys.length > 0 ? allZaiKeys : (provider.key ? [provider.key] : []))
-          : (allMistralKeys.length > 0 ? allMistralKeys : (provider.key ? [provider.key] : []));
-
-      // Spread requests evenly across all configured Z.AI keys via round-robin to maximize free-tier throughput
-      let activeThirdPartyKeys = baseKeys;
-      if (provider.name === 'zai' && baseKeys.length > 1) {
-        const startIdx = zaiKeyCursor % baseKeys.length;
-        zaiKeyCursor = (zaiKeyCursor + 1) % baseKeys.length;
-        activeThirdPartyKeys = [...baseKeys.slice(startIdx), ...baseKeys.slice(0, startIdx)];
-      }
-
-      let lastRateLimitError: any = null;
-      // Automatic 5-Key Failover: Try each configured key in the provider's pool
-      for (const currentThirdPartyKey of activeThirdPartyKeys) {
-        if (!currentThirdPartyKey) continue;
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-        try {
-          const tpRes = await generateWithOpenAICompatible(file, settings, currentThirdPartyKey, provider.name as 'groq' | 'mistral' | 'zai', previewUrl, signal);
-          if (tpRes && tpRes.title) return tpRes;
-        } catch (tpErr: any) {
-          if (tpErr?.name === 'AbortError') throw tpErr;
-          if (String(tpErr?.message || '').includes('Rate Limit')) {
-            lastRateLimitError = tpErr;
-          }
-          console.warn(`${provider.name} key failed, automatically failing over to next key:`, tpErr);
-        }
-      }
-
-      // For Z.AI free-tier concurrency spikes (429), do 1 polite backoff retry before falling back
-      if (provider.name === 'zai' && lastRateLimitError && activeThirdPartyKeys.length > 0 && !signal?.aborted) {
-        await new Promise(resolve => setTimeout(resolve, 1800));
-        if (!signal?.aborted) {
-          try {
-            const retryRes = await generateWithOpenAICompatible(file, settings, activeThirdPartyKeys[0], 'zai', previewUrl, signal);
-            if (retryRes && retryRes.title) return retryRes;
-          } catch (retryErr: any) {
-            if (retryErr?.name === 'AbortError') throw retryErr;
-            console.warn("Z.AI backoff retry failed, recovering via server Gemini Vision:", retryErr);
-          }
-        }
-      }
-
-      // If all configured 3P keys failed, automatically recover using server Gemini Vision
-      return await callServerGemini(file, settings, allGeminiKeys, previewUrl, signal);
+      throw new Error(`Google Gemini could not generate metadata for ${file.name}`);
     }
+
+    // Non-Gemini providers: strictly run ONLY the selected provider (never silently fall back to Gemini!)
+    const providerLabel = PROVIDER_LABELS[selectedProvider];
+    const baseKeys = selectedProvider === 'groq'
+      ? allGroqKeys
+      : selectedProvider === 'zai'
+        ? allZaiKeys
+        : allMistralKeys;
+
+    if (baseKeys.length === 0) {
+      throw new Error(`No ${providerLabel} API key configured! Click "Manage Keys" → ${providerLabel} and add your API key.`);
+    }
+
+    // Spread requests evenly across all configured keys in the 5-key pool via round-robin
+    let orderedKeys = baseKeys;
+    if (baseKeys.length > 1) {
+      const cursor = providerKeyCursors[selectedProvider] || 0;
+      const startIdx = cursor % baseKeys.length;
+      providerKeyCursors[selectedProvider] = (cursor + 1) % baseKeys.length;
+      orderedKeys = [...baseKeys.slice(startIdx), ...baseKeys.slice(0, startIdx)];
+    }
+
+    let lastError: any = null;
+    let sawRateLimit = false;
+
+    for (const currentKey of orderedKeys) {
+      if (!currentKey) continue;
+      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+      try {
+        const tpRes = await generateWithOpenAICompatible(file, settings, currentKey, selectedProvider, previewUrl, signal);
+        if (tpRes && tpRes.title) return tpRes;
+      } catch (tpErr: any) {
+        if (tpErr?.name === 'AbortError') throw tpErr;
+        lastError = tpErr;
+        if (String(tpErr?.message || '').toLowerCase().includes('rate limit') || String(tpErr?.message || '').includes('429')) {
+          sawRateLimit = true;
+        }
+        console.warn(`${providerLabel} key failed, trying next configured ${providerLabel} key:`, tpErr);
+      }
+    }
+
+    // On transient rate-limit / concurrency spikes, perform 1 polite backoff retry on the selected provider
+    if (sawRateLimit && orderedKeys.length > 0 && !signal?.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 1800));
+      if (!signal?.aborted) {
+        try {
+          const retryRes = await generateWithOpenAICompatible(file, settings, orderedKeys[0], selectedProvider, previewUrl, signal);
+          if (retryRes && retryRes.title) return retryRes;
+        } catch (retryErr: any) {
+          if (retryErr?.name === 'AbortError') throw retryErr;
+          lastError = retryErr;
+        }
+      }
+    }
+
+    throw lastError || new Error(`${providerLabel} could not generate metadata for ${file.name}.`);
   } catch (error) {
-    console.warn("AI metadata generation encountered error:", error);
+    console.warn(`${PROVIDER_LABELS[selectedProvider]} metadata generation error:`, error);
     throw error;
   }
 }
@@ -1994,12 +2006,18 @@ async function generateWithOpenAICompatible(
     try {
       let response = await sendProxyRequest(buildRequestBody(model, Boolean(imageData), provider === 'zai'), controller.signal);
 
-      // If Z.AI rejects thinking param or vision payload with 400/404, gracefully retry on free glm-4.5-flash text mode
-      if (provider === 'zai' && (response.status === 400 || response.status === 404)) {
-        const retryModel = imageData ? "glm-4.6v-flash" : "glm-4.5-flash";
-        response = await sendProxyRequest(buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
-        if (!response.ok && imageData) {
-          response = await sendProxyRequest(buildRequestBody("glm-4.5-flash", false, false), controller.signal);
+      // Graceful vision-to-text / parameter fallback within the SAME selected provider (never cross-provider!)
+      if (response.status === 400 || response.status === 404) {
+        if (provider === 'zai') {
+          const retryModel = imageData ? "glm-4.6v-flash" : "glm-4.5-flash";
+          response = await sendProxyRequest(buildRequestBody(retryModel, Boolean(imageData), false), controller.signal);
+          if (!response.ok && imageData) {
+            response = await sendProxyRequest(buildRequestBody("glm-4.5-flash", false, false), controller.signal);
+          }
+        } else if (provider === 'groq' && imageData) {
+          response = await sendProxyRequest(buildRequestBody("llama-3.3-70b-versatile", false, false), controller.signal);
+        } else if (provider === 'mistral' && imageData) {
+          response = await sendProxyRequest(buildRequestBody("mistral-small-latest", false, false), controller.signal);
         }
       }
 
@@ -2007,10 +2025,10 @@ async function generateWithOpenAICompatible(
         const errorData = await response.json().catch(() => ({}));
         const msg = errorData.error?.message || errorData.message || `API Error (${response.status})`;
         
-        if (response.status === 429) throw new Error(`${provider.toUpperCase()} Rate Limit: Too many requests. Please wait.`);
-        if (response.status === 401) throw new Error(`${provider.toUpperCase()} Error: Invalid API Key.`);
+        if (response.status === 429) throw new Error(`${PROVIDER_LABELS[provider]} Rate Limit: Too many requests. Please wait or add more keys.`);
+        if (response.status === 401 || response.status === 403) throw new Error(`${PROVIDER_LABELS[provider]} Error: Invalid or unauthorized API Key.`);
         
-        throw new Error(`${provider.toUpperCase()}: ${msg}`);
+        throw new Error(`${PROVIDER_LABELS[provider]}: ${msg}`);
       }
 
       const data = await response.json();

@@ -359,6 +359,7 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({
         customInstructions,
         apiKey: activeGeminiKey,
         apiConfig,
+        activeProvider: activeKey?.provider || 'gemini',
         modelName: selectedModel,
         turboSpeed: true,
       });
@@ -405,6 +406,7 @@ export const ExtensionsModal: React.FC<ExtensionsModalProps> = ({
           customInstructions,
           apiKey: activeGeminiKey,
           apiConfig,
+          activeProvider: activeKey?.provider || 'gemini',
           modelName: selectedModel,
           turboSpeed: true,
         },
