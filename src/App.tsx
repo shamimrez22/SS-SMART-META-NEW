@@ -1411,20 +1411,15 @@ export default function App() {
     message: ''
   });
 
-  // Auto-dismiss completed embed popup cleanly after 2.5 seconds only when all saved files were also renamed on disk
+  // Auto-dismiss completed embed popup cleanly after 2.2 seconds whenever files were written in-place to disk
   useEffect(() => {
-    if (
-      embedPopup.isOpen &&
-      embedPopup.status === 'completed' &&
-      embedPopup.inPlaceCount > 0 &&
-      (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
-    ) {
+    if (embedPopup.isOpen && embedPopup.status === 'completed' && embedPopup.inPlaceCount > 0) {
       const timer = setTimeout(() => {
         setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-      }, 2500);
+      }, 2200);
       return () => clearTimeout(timer);
     }
-  }, [embedPopup.isOpen, embedPopup.status, embedPopup.inPlaceCount, embedPopup.renamedDiskCount]);
+  }, [embedPopup.isOpen, embedPopup.status, embedPopup.inPlaceCount]);
 
   const verifyHandlePermission = async (handle: any): Promise<boolean> => {
     if (!handle) return false;
@@ -2027,23 +2022,45 @@ export default function App() {
       const handlesMap: Record<string, any> = {};
       const filesByNameMap = new Map<string, { file: File; handle: any }>();
 
-      // Request readwrite permissions RIGHT AT UPLOAD TIME before awaiting getFile() so Embed never needs to re-ask!
-      try {
-        for (const fh of fileHandles) {
+      // Request readwrite permissions RIGHT AT UPLOAD TIME before awaiting getFile() so Embed NEVER asks again!
+      for (const fh of fileHandles) {
+        try {
           if (typeof fh.queryPermission === 'function') {
             const qp = await fh.queryPermission({ mode: 'readwrite' });
             if (qp !== 'granted' && typeof fh.requestPermission === 'function') {
-              const res = await fh.requestPermission({ mode: 'readwrite' });
-              if (res !== 'granted') break;
+              await fh.requestPermission({ mode: 'readwrite' });
             }
           }
-        }
-      } catch {}
+        } catch {}
+      }
+
+      // Silently check if we already have a verified folder handle in memory or IndexedDB that contains these files
+      // so even SELECT FILE gets automatic disk rename on Embed with ZERO folder picker!
+      let autoMatchedDir: any = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+      if (!autoMatchedDir && !isInIframeSafe()) {
+        try {
+          const persisted = await loadDirHandleFromIdb();
+          if (persisted && typeof persisted.queryPermission === 'function') {
+            const qp = await persisted.queryPermission({ mode: 'readwrite' });
+            if (qp === 'granted') {
+              autoMatchedDir = persisted;
+            }
+          }
+        } catch {}
+      }
 
       for (const fh of fileHandles) {
         try {
           const f: File = await fh.getFile();
           (f as any).handle = fh;
+          if (autoMatchedDir) {
+            try {
+              const checkFh = await autoMatchedDir.getFileHandle(f.name);
+              if (checkFh && (typeof checkFh.isSameEntry !== 'function' || await checkFh.isSameEntry(fh))) {
+                (f as any).parentDirHandle = autoMatchedDir;
+              }
+            } catch {}
+          }
           pickedFiles.push(f);
           handlesMap[f.name] = fh;
           handlesMap[f.name.toLowerCase()] = fh;
@@ -4367,22 +4384,12 @@ export default function App() {
       }
     }
 
-    // Only open OS Folder Picker if NEITHER a folder handle NOR any file handle exists at all
-    if (!activeDir && !anyFileHandle && !fsApiBlocked && !isInIframeSafe() && typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
-      await handleDirectorySelect(type);
-      activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(filesRef.current);
-      // Re-read filesRef.current so newly attached handles from handleDirectorySelect are used!
-      sourceFiles = (filesRef.current && filesRef.current.length > 0) ? filesRef.current : files;
-      candidateFiles = filterByType(sourceFiles);
-      anyFileHandle = getAnyFileHandle(candidateFiles);
-      // If Desktop/Downloads permission modal opened (no handle yet), wait for user's 1-click file selection which will auto-resume handleEmbed
-      if (!activeDir && !anyFileHandle) {
-        return;
-      }
+    // NEVER open an OS Folder Picker or File Picker when clicking Embed!
+    // Automatically use the folder/file handles already granted at upload time (or silently restored from IndexedDB).
+    // Ensure readwrite permission is active on already-connected handles during this click gesture.
+    if (activeDir || anyFileHandle) {
+      await requestReadWriteOnHandles(activeDir, candidateFiles);
     }
-
-    // Request readwrite permissions on folder and all file handles during this click gesture
-    await requestReadWriteOnHandles(activeDir, candidateFiles);
 
     setEmbedPopup({
       isOpen: true,
@@ -4538,8 +4545,9 @@ export default function App() {
       }
     }
 
+    const supportsDirectDiskApi = typeof window !== 'undefined' && ('showDirectoryPicker' in window || 'showOpenFilePicker' in window);
     const allSavedAndRenamed = inPlaceCount > 0 && renamedDiskCount >= inPlaceCount;
-    const savedButNeedsFolderRename = inPlaceCount > 0 && renamedDiskCount < inPlaceCount && settings.autoSyncFilenameWithTitle !== false;
+    const savedInsideOnly = inPlaceCount > 0 && renamedDiskCount < inPlaceCount;
 
     setEmbedPopup(prev => ({
       ...prev,
@@ -4548,29 +4556,38 @@ export default function App() {
       inPlaceCount,
       renamedDiskCount,
       message: allSavedAndRenamed
-        ? `Successfully embedded metadata & renamed ${inPlaceCount} main file(s) directly on disk!`
-        : savedButNeedsFolderRename
-          ? `মূল ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে (${inPlaceCount}টি), তবে Chrome-এ ফাইলের নাম (Filename) পরিবর্তন করতে একবার ফোল্ডার কানেক্ট করুন।`
+        ? `সফলভাবে ${inPlaceCount}টি মূল ফাইলে মেটাডাটা ও ফাইল রিনেম দুটোই সরাসরি বসে গেছে!`
+        : savedInsideOnly
+          ? `সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা সরাসরি বসে গেছে!`
           : (isInIframeSafe()
-              ? 'মেইন ফাইলে সরাসরি Embed করতে নতুন ট্যাবে (NEW TAB) ওপেন করুন।'
-              : 'মেইন ফাইলে সরাসরি Embed করতে নিচের বাটনে ক্লিক করে ফোল্ডার বা ফাইল পারমিশন দিন।'),
+              ? 'প্রিভিউ ফ্রেম থেকে সরাসরি ডিস্ক রাইট ব্লক থাকে—NEW TAB-এ ওপেন করুন।'
+              : !supportsDirectDiskApi
+                ? 'আপনার ব্রাউজার (Firefox/Safari) সরাসরি মেইন ফাইল এডিট সাপোর্ট করে না—Chrome বা Edge ব্যবহার করুন।'
+                : 'সরাসরি মেইন ফাইলে Embed করতে প্রথমে SELECT FOLDER দিয়ে ফোল্ডারটি লোড করুন।'),
     }));
 
-    if (allSavedAndRenamed) {
+    if (inPlaceCount > 0) {
       setTimeout(() => {
         setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
       }, 2200);
       showNotification(
-        `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা ও ফাইল রিনেম দুটোই সম্পন্ন হয়েছে!`,
+        allSavedAndRenamed
+          ? `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা ও ফাইল রিনেম দুটোই সরাসরি বসে গেছে!`
+          : `✓ ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা সরাসরি বসে গেছে! (ফাইলের নামও অটো রিনেম চাইলে ফোল্ডারটি SELECT FOLDER দিয়ে তুলুন)`,
         'success'
       );
-    } else if (savedButNeedsFolderRename) {
+    } else if (!supportsDirectDiskApi) {
       showNotification(
-        `✓ ${inPlaceCount}টি ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে। ফাইলের নাম (Filename) সরাসরি পরিবর্তন করতে পপআপ থেকে ১ বার ফোল্ডার সিলেক্ট করুন।`,
+        `⚠️ Firefox/Safari সরাসরি মেইন ফাইল এডিট ব্লক করে! ১ ক্লিকে সরাসরি মেইন ফাইলে Embed ও Rename করতে Google Chrome বা Microsoft Edge ব্যবহার করুন।`,
+        'error'
+      );
+    } else if (isInIframeSafe()) {
+      showNotification(
+        `⚠️ সরাসরি মেইন ফাইলে Embed করতে ওপরের NEW TAB বাটনে ক্লিক করে নতুন ট্যাবে ওপেন করুন।`,
         'info'
       );
     }
-    // NEVER auto-download a .ZIP file! When inPlaceCount === 0, embedPopup shows direct main-file disk write actions only.
+    // NEVER open folder/file pickers or auto-download ZIP on Embed click!
   };
 
   const filteredFiles = useMemo(() => {
@@ -5355,31 +5372,7 @@ export default function App() {
               </span>
             </div>
 
-            {/* 1-Click Folder Connect to Rename Main Files on Disk when metadata was saved via SELECT FILE (no folder handle yet) */}
-            {embedPopup.status === 'completed' && embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) < embedPopup.inPlaceCount && settings.autoSyncFilenameWithTitle !== false && !isInIframeSafe() && (
-              <div className="pt-1.5 mt-1 border-t border-slate-700/70 flex flex-col gap-1.5">
-                <p className="text-[10px] text-amber-300 leading-snug">
-                  মূল ফাইলের ভেতরে মেটাডাটা সেভ হয়েছে। Chrome-এ ফাইলের নাম (Filename) সরাসরি পরিবর্তন করতে ১ বার ফোল্ডার কানেক্ট করুন (Desktop/Downloads-এর বাইরে D: বা E: ফোল্ডারে রাখুন):
-                </p>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const targetType = embedPopup.type === 'single' ? 'all' : embedPopup.type;
-                    setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                    await handleDirectorySelect(targetType);
-                    if (directoryHandleRef.current) {
-                      await handleEmbed(targetType);
-                    }
-                  }}
-                  className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                >
-                  <FolderCheck size={12} />
-                  <span>ফোল্ডার সিলেক্ট করে ফাইল রিনেম করুন (১ বার)</span>
-                </button>
-              </div>
-            )}
-
-            {/* Direct Main-File Disk Write Action ONLY (Zero ZIP Download!) when browser has no disk handle yet */}
+            {/* Clean, Honest Browser Guidance when direct disk handles are unavailable (NEVER ask for folder picker loop!) */}
             {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
               <div className="pt-1.5 mt-1 border-t border-slate-700/70 flex flex-col gap-1.5">
                 {isInIframeSafe() ? (
@@ -5406,37 +5399,104 @@ export default function App() {
                       <span>NEW TAB-এ খুলুন (ডিরেক্ট মেইন ফাইল Embed)</span>
                     </a>
                   </>
-                ) : (
+                ) : (typeof window !== 'undefined' && !('showDirectoryPicker' in window)) ? (
                   <>
                     <p className="text-[10px] text-amber-300 leading-snug">
-                      মূল ফাইলে সরাসরি মেটাডাটা বসাতে ও ফাইল রিনেম করতে ফোল্ডার পারমিশন দিন (কোনো ZIP ডাউনলোড হবে না):
+                      ⚠️ আপনার বর্তমান ব্রাউজার (Firefox / Safari) কোনো ওয়েবসাইটকে সরাসরি মেইন ফাইল এডিট করতে দেয় না। Embed ক্লিক করলেই সাথে সাথে মেইন ফাইলে বসতে এই লিংকটি <b>Google Chrome</b> বা <b>Microsoft Edge</b>-এ খুলে <b>SELECT FOLDER</b> ব্যবহার করুন:
                     </p>
                     <button
                       type="button"
                       onClick={async () => {
-                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                        await handleDirectorySelect(embedPopup.type === 'single' ? 'all' : embedPopup.type);
-                        if (directoryHandleRef.current) {
-                          await handleEmbed(embedPopup.type === 'single' ? 'all' : embedPopup.type);
-                        }
+                        try {
+                          await navigator.clipboard.writeText(window.location.href);
+                          showNotification('✓ লিংক কপি হয়েছে! Google Chrome বা Edge-এ পেস্ট করে ওপেন করুন।', 'success');
+                        } catch {}
                       }}
                       className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
                     >
-                      <FolderCheck size={12} />
-                      <span>ফোল্ডার সিলেক্ট করে মেইন ফাইলে Embed ও Rename করুন</span>
+                      <ExternalLink size={12} />
+                      <span>লিংক কপি করুন (Chrome / Edge-এ ওপেন করুন)</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        pendingEmbedTypeRef.current = embedPopup.type === 'single' ? 'all' : embedPopup.type;
-                        setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                        await handleFileSelectDirect();
-                      }}
-                      className="w-full py-1.5 px-2.5 bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                    >
-                      <Upload size={12} />
-                      <span>Desktop/Downloads মেইন ফাইল সিলেক্ট (Ctrl+A)</span>
-                    </button>
+                    {latestEmbeddedBlobsRef.current.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const blobs = latestEmbeddedBlobsRef.current;
+                          setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                          if (blobs.length === 1) {
+                            const url = URL.createObjectURL(blobs[0].blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = blobs[0].filename;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 4000);
+                          } else if (blobs.length > 1) {
+                            const zip = new JSZip();
+                            for (const item of blobs) {
+                              zip.file(item.filename, item.blob);
+                            }
+                            const zipBlob = await zip.generateAsync({ type: 'blob' });
+                            const url = URL.createObjectURL(zipBlob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `embedded_metadata_files_${blobs.length}.zip`;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 6000);
+                          }
+                        }}
+                        className="w-full py-1.5 px-2.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                      >
+                        <Download size={12} />
+                        <span>এখনকার Embedded ফাইলগুলো ডাউনলোড করুন ({latestEmbeddedBlobsRef.current.length})</span>
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <p className="text-[10px] text-amber-300 leading-snug">
+                      ফাইলগুলো ডিস্ক পারমিশন ছাড়া লোড হয়েছিল। পরেরবার শুরুতেই <b>SELECT FOLDER</b> দিয়ে ফোল্ডার তুললে Embed ক্লিক করলেই সাথে সাথে মেইন ফাইলে বসে যাবে, আর কখনো লোকেশন চাইবে না।
+                    </p>
+                    {latestEmbeddedBlobsRef.current.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const blobs = latestEmbeddedBlobsRef.current;
+                          setEmbedPopup(prev => ({ ...prev, isOpen: false }));
+                          if (blobs.length === 1) {
+                            const url = URL.createObjectURL(blobs[0].blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = blobs[0].filename;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 4000);
+                          } else if (blobs.length > 1) {
+                            const zip = new JSZip();
+                            for (const item of blobs) {
+                              zip.file(item.filename, item.blob);
+                            }
+                            const zipBlob = await zip.generateAsync({ type: 'blob' });
+                            const url = URL.createObjectURL(zipBlob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `embedded_metadata_files_${blobs.length}.zip`;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            setTimeout(() => URL.revokeObjectURL(url), 6000);
+                          }
+                        }}
+                        className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
+                      >
+                        <Download size={12} />
+                        <span>Embedded ফাইলগুলো ডাউনলোড করুন ({latestEmbeddedBlobsRef.current.length})</span>
+                      </button>
+                    )}
                   </>
                 )}
               </div>
