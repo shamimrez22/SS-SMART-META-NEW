@@ -114,6 +114,27 @@ const VideoRowThumbnail = React.memo(({ file, onUpdatePreview }: { file: StockMe
   const [thumbUrl, setThumbUrl] = React.useState<string | undefined>(
     file.previewUrl?.startsWith('data:image/') ? file.previewUrl : undefined
   );
+  const [liveVideoUrl, setLiveVideoUrl] = React.useState<string | undefined>(
+    file.previewUrl && (file.previewUrl.startsWith('blob:') || file.previewUrl.startsWith('http')) ? file.previewUrl : undefined
+  );
+
+  React.useEffect(() => {
+    let createdObjUrl: string | null = null;
+    const fObj = (file as any).fileObject as File | undefined;
+    if (fObj && fObj.size > 0) {
+      try {
+        createdObjUrl = URL.createObjectURL(fObj);
+        setLiveVideoUrl(createdObjUrl);
+      } catch {}
+    } else if (file.previewUrl && (file.previewUrl.startsWith('blob:') || file.previewUrl.startsWith('http'))) {
+      setLiveVideoUrl(file.previewUrl);
+    }
+    return () => {
+      if (createdObjUrl) {
+        try { URL.revokeObjectURL(createdObjUrl); } catch {}
+      }
+    };
+  }, [file.id, (file as any).fileObject]);
 
   React.useEffect(() => {
     if (file.previewUrl?.startsWith('data:image/')) {
@@ -121,12 +142,13 @@ const VideoRowThumbnail = React.memo(({ file, onUpdatePreview }: { file: StockMe
       return;
     }
 
-    if (file.previewUrl && (file.previewUrl.startsWith('blob:') || file.previewUrl.startsWith('http'))) {
+    const srcToCapture = liveVideoUrl || (file.previewUrl && (file.previewUrl.startsWith('blob:') || file.previewUrl.startsWith('http')) ? file.previewUrl : undefined);
+    if (srcToCapture) {
       const vid = document.createElement('video');
       vid.preload = 'metadata';
       vid.muted = true;
       vid.playsInline = true;
-      vid.src = file.previewUrl;
+      vid.src = srcToCapture;
 
       let captured = false;
       const doCapture = () => {
@@ -172,7 +194,31 @@ const VideoRowThumbnail = React.memo(({ file, onUpdatePreview }: { file: StockMe
       }, 1500);
       return () => clearTimeout(t);
     }
-  }, [file.previewUrl, file.id, onUpdatePreview]);
+  }, [file.previewUrl, file.id, liveVideoUrl, onUpdatePreview]);
+
+  if (liveVideoUrl) {
+    return (
+      <div className="w-full h-full relative bg-slate-950 flex items-center justify-center overflow-hidden">
+        <video 
+          src={liveVideoUrl} 
+          autoPlay
+          loop
+          muted 
+          playsInline 
+          preload="auto"
+          poster={thumbUrl}
+          className="w-full h-full object-cover block pointer-events-none"
+          onEnded={(e) => {
+            try {
+              e.currentTarget.currentTime = 0;
+              e.currentTarget.play().catch(() => {});
+            } catch {}
+          }}
+        />
+        <span className="absolute bottom-0 right-0 text-[7px] bg-black/85 text-purple-300 px-0.5 rounded-tl font-bold leading-none z-2">▶</span>
+      </div>
+    );
+  }
 
   if (thumbUrl) {
     return (
@@ -182,39 +228,6 @@ const VideoRowThumbnail = React.memo(({ file, onUpdatePreview }: { file: StockMe
           alt={file.filename} 
           className="w-full h-full object-cover block relative z-1"
           decoding="async"
-        />
-        <span className="absolute bottom-0 right-0 text-[7px] bg-black/85 text-purple-300 px-0.5 rounded-tl font-bold leading-none z-2">▶</span>
-      </div>
-    );
-  }
-
-  if (file.previewUrl) {
-    return (
-      <div className="w-full h-full relative bg-slate-950 flex items-center justify-center overflow-hidden">
-        <video 
-          src={file.previewUrl} 
-          muted 
-          playsInline 
-          preload="metadata"
-          className="w-full h-full object-cover block pointer-events-none"
-          onLoadedData={(e) => {
-            try {
-              const v = e.currentTarget;
-              if (v.videoWidth > 0) {
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.min(v.videoWidth, 320);
-                canvas.height = Math.round((canvas.width * (v.videoHeight || 180)) / (v.videoWidth || 320));
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                  ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-                  const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-                  setThumbUrl(dataUrl);
-                  file.previewUrl = dataUrl;
-                  if (onUpdatePreview) onUpdatePreview(file.id, dataUrl);
-                }
-              }
-            } catch {}
-          }}
         />
         <span className="absolute bottom-0 right-0 text-[7px] bg-black/85 text-purple-300 px-0.5 rounded-tl font-bold leading-none z-2">▶</span>
       </div>
@@ -249,6 +262,7 @@ const TableRow = React.memo<TableRowProps>(({
   const isErrorThis = file.status === 'error';
   
   const ext = (file.fileType || file.filename.split('.').pop() || '').toLowerCase();
+  const fIsPsd = ['psd', 'psb'].includes(ext);
   const fIsVec = ['eps', 'ai', 'svg'].includes(ext) || file.fileType === 'vector';
   const fIsVid = ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext) || file.fileType === 'video';
 
@@ -314,7 +328,7 @@ const TableRow = React.memo<TableRowProps>(({
           ) : file.previewUrl ? (
             <div className="w-full h-full relative bg-slate-900 flex items-center justify-center">
               <span className="absolute text-[8px] font-bold text-slate-500 select-none">
-                {fIsVec ? 'EPS' : 'IMG'}
+                {fIsPsd ? 'PSD' : fIsVec ? 'EPS' : 'IMG'}
               </span>
               <img 
                 src={file.previewUrl} 
@@ -325,13 +339,18 @@ const TableRow = React.memo<TableRowProps>(({
                   (e.currentTarget as HTMLImageElement).classList.add('opacity-0');
                 }}
               />
+              {fIsPsd && (
+                <span className="absolute bottom-0 right-0 text-[6.5px] bg-sky-600/95 text-white px-0.5 rounded-tl font-black leading-none z-2">
+                  PSD
+                </span>
+              )}
             </div>
           ) : (
             <div className={cn(
               "w-full h-full flex items-center justify-center text-[10px] font-bold",
-              fIsVec ? "bg-amber-500/20 text-amber-300" : "bg-blue-500/20 text-blue-300"
+              fIsPsd ? "bg-sky-500/25 text-sky-300" : fIsVec ? "bg-amber-500/20 text-amber-300" : "bg-blue-500/20 text-blue-300"
             )}>
-              {fIsVec ? 'EPS' : 'IMG'}
+              {fIsPsd ? 'PSD' : fIsVec ? 'EPS' : 'IMG'}
             </div>
           )}
         </div>
@@ -835,18 +854,54 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               if (onOpenAdminLogin) onOpenAdminLogin();
               else if (onOpenAdmin) onOpenAdmin();
             }}
-            className="flex flex-col cursor-pointer select-none group"
+            className="flex flex-col cursor-pointer select-none group shrink-0"
             title="SS SMART META"
           >
-            <h1 className={cn("text-2xl font-bold tracking-tight leading-none group-hover:text-cyan-300 transition-colors", isBlue ? "text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.4)]" : (isDark ? "text-white" : "text-[#359FA0] drop-shadow-[0_0_8px_rgba(53,159,160,0.4)]"))}>SS SMART META</h1>
-            <span className="text-[10px] sm:text-[11px] font-mono font-black tracking-widest text-cyan-400 uppercase leading-none mt-1">DEVELOPED BY MD.SHAMIM REZA</span>
+            <h1 className={cn("text-xl sm:text-2xl font-black tracking-tight leading-none group-hover:text-cyan-300 transition-colors", isBlue ? "text-cyan-300 drop-shadow-[0_0_8px_rgba(34,211,238,0.4)]" : (isDark ? "text-white" : "text-[#359FA0] drop-shadow-[0_0_8px_rgba(53,159,160,0.4)]"))}>SS SMART META</h1>
+            <span className="text-[10px] font-mono font-black tracking-widest text-cyan-400 uppercase leading-none mt-1">DEVELOPED BY MD.SHAMIM REZA</span>
+          </div>
+        </div>
+
+        {/* Center Studio Command & Live Telemetry Bar (Eliminates Middle Gap in Header) */}
+        <div className={cn(
+          "hidden lg:flex items-center justify-center gap-3 px-4 py-1.5 rounded-lg border flex-1 mx-4 max-w-3xl transition-all",
+          isBlue
+            ? "bg-gradient-to-r from-[#0a1d3b] via-[#0e274e] to-[#0a1d3b] border-blue-500/50 shadow-[0_0_14px_rgba(37,99,235,0.25)]"
+            : (isDark
+              ? "bg-gradient-to-r from-[#162333] via-[#1c2d42] to-[#162333] border-[#334b68]"
+              : "bg-gradient-to-r from-[#082226] via-[#0c2e33] to-[#082226] border-[#359FA0]/45 shadow-[0_0_14px_rgba(53,159,160,0.2)]")
+        )}>
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 whitespace-nowrap">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <span>Assets: <strong className="text-white font-mono">{allFilesCount}</strong></span>
+          </div>
+          <span className="text-slate-500">·</span>
+          <div className="text-xs font-semibold text-emerald-300 whitespace-nowrap">
+            Done: <strong className="font-mono">{completedCount}</strong>
+          </div>
+          <span className="text-slate-500">·</span>
+          <div className="text-xs font-semibold text-amber-300 whitespace-nowrap">
+            Pending: <strong className="font-mono">{remainingCount}</strong>
+          </div>
+          <span className="text-slate-500">·</span>
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            title="Click to configure Batch Speed & Generation Options in Full-Display Settings"
+            className="text-xs font-semibold text-purple-300 hover:text-purple-200 whitespace-nowrap cursor-pointer"
+          >
+            Speed: <strong className="font-mono">{settings.concurrency || 2}x</strong>
+          </button>
+          <span className="text-slate-500">·</span>
+          <div className="flex items-center gap-1 px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 font-bold text-[10.5px] whitespace-nowrap">
+            <span>IMG • PSD • EPS • VID</span>
           </div>
         </div>
 
         {/* Right: Provider, Status & Action Links */}
-        <div className="flex items-center gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
           {/* Provider Select */}
-          <div className={cn("flex items-center gap-1.5 text-xs", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-slate-700"))}>
+          <div className={cn("flex items-center gap-1.5 text-xs font-semibold", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-teal-100"))}>
             <span>Provider:</span>
             <select 
               value={activeKey.provider}
@@ -856,10 +911,10 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                 setActiveKey({ provider, index: firstReadyIndex !== -1 ? firstReadyIndex : 0 });
               }}
               className={cn(
-                "border rounded px-2.5 py-1 text-xs focus:outline-none cursor-pointer transition-colors",
+                "border rounded-md px-2.5 py-1 text-xs font-bold focus:outline-none cursor-pointer transition-colors",
                 isBlue 
                   ? "bg-[#0c2246] border-[#2563eb] text-white shadow-[0_0_8px_rgba(37,99,235,0.3)]" 
-                  : (isDark ? "bg-[#1b2737] border-slate-700/80 text-white" : "bg-[#0a2426] border-[#359FA0]/50 text-white shadow-2xs")
+                  : (isDark ? "bg-[#1b2737] border-slate-600 text-white" : "bg-[#0a2426] border-[#359FA0]/60 text-white shadow-2xs")
               )}
             >
               <option value="gemini">Gemini</option>
@@ -876,10 +931,10 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             const provShortName = prov === 'zai' ? 'Z.AI' : prov === 'groq' ? 'Groq' : prov === 'mistral' ? 'Mistral' : 'Gemini';
             const hasKey = provKeys.length > 0;
             return (
-              <div className={cn("flex items-center gap-1.5 text-xs", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-teal-200"))}>
+              <div className={cn("flex items-center gap-1.5 text-xs font-semibold", isBlue ? "text-blue-200" : (isDark ? "text-slate-200" : "text-teal-200"))}>
                 <span>API Key:</span>
                 {hasKey ? (
-                  <span className="flex items-center gap-1 text-[#22c55e] font-medium">
+                  <span className="flex items-center gap-1 text-[#22c55e] font-bold">
                     <span className="w-2.5 h-2.5 bg-[#22c55e] rounded-xs inline-block" />
                     {provShortName} ({provKeys.length})
                   </span>
@@ -887,7 +942,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                   <button
                     type="button"
                     onClick={() => (setIsManageKeysOpen ? setIsManageKeysOpen(true) : setIsSettingsOpen(true))}
-                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300 font-medium cursor-pointer underline decoration-dotted"
+                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300 font-bold cursor-pointer underline decoration-dotted"
                     title={`Click to add your ${provShortName} API key`}
                   >
                     <span className="w-2.5 h-2.5 bg-amber-400 rounded-xs inline-block" />
@@ -909,21 +964,22 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               }
             }}
             className={cn(
-              "px-3 py-1 rounded text-xs font-normal transition-colors cursor-pointer",
+              "px-3 py-1 rounded-md text-xs font-bold transition-all cursor-pointer active:scale-95",
               isBlue 
                 ? "bg-[#0c2246] hover:bg-[#143265] text-cyan-200 border border-[#2563eb]" 
-                : (isDark ? "bg-[#172535] hover:bg-[#203247] text-white border border-[#0284c7]" : "bg-[#0a2729] hover:bg-[#113a3d] text-[#359FA0] border border-[#359FA0]/50 shadow-2xs")
+                : (isDark ? "bg-[#172535] hover:bg-[#203247] text-white border border-[#0284c7]" : "bg-[#0a2729] hover:bg-[#113a3d] text-[#359FA0] border border-[#359FA0]/60 shadow-2xs")
             )}
           >
             Manage Keys
           </button>
 
           {/* Website Link */}
-          <button 
-            type="button"
-            onClick={() => window.open('https://ais.google', '_blank')}
+          <a 
+            href="https://ais.google"
+            target="_blank"
+            rel="noopener noreferrer"
             className={cn(
-              "flex items-center gap-1.5 px-3 py-1 rounded text-xs font-normal transition-colors cursor-pointer",
+              "flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer no-underline",
               isBlue 
                 ? "bg-[#0c2246] hover:bg-[#143265] text-cyan-300 border border-[#2563eb]" 
                 : (isDark ? "bg-[#172535] hover:bg-[#203247] text-cyan-300 border border-[#0284c7]" : "bg-[#0a2729] hover:bg-[#113a3d] text-cyan-300 border border-[#359FA0]/50 shadow-2xs")
@@ -931,14 +987,14 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           >
             <Globe size={12} className={isBlue ? "text-cyan-400" : (isDark ? "text-[#0284c7]" : "text-[#359FA0]")} />
             <span>Website</span>
-          </button>
+          </a>
 
           {/* WhatsApp Support */}
           <button 
             type="button"
             onClick={() => setIsContactOpen(true)}
             className={cn(
-              "flex items-center gap-1.5 px-3 py-1 rounded text-xs font-normal transition-colors cursor-pointer",
+              "flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer",
               isBlue 
                 ? "bg-[#0c2246] hover:bg-[#143265] text-emerald-300 border border-emerald-500" 
                 : (isDark ? "bg-[#172535] hover:bg-[#203247] text-emerald-300 border border-[#16a34a]" : "bg-[#0a2729] hover:bg-[#113a3d] text-emerald-300 border border-emerald-500/60 shadow-2xs")
@@ -949,11 +1005,12 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           </button>
 
           {/* YouTube Channel */}
-          <button 
-            type="button"
-            onClick={() => window.open('https://youtube.com', '_blank')}
+          <a 
+            href="https://youtube.com"
+            target="_blank"
+            rel="noopener noreferrer"
             className={cn(
-              "flex items-center gap-1.5 px-3 py-1 rounded text-xs font-normal transition-colors cursor-pointer",
+              "flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-bold transition-all cursor-pointer no-underline",
               isBlue 
                 ? "bg-[#0c2246] hover:bg-[#143265] text-rose-300 border border-rose-500" 
                 : (isDark ? "bg-[#172535] hover:bg-[#203247] text-rose-300 border border-[#dc2626]" : "bg-[#0a2729] hover:bg-[#113a3d] text-rose-300 border border-rose-400/60 shadow-2xs")
@@ -961,20 +1018,24 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           >
             <span className="text-[#ef4444] text-xs">▶</span>
             <span>YouTube</span>
-          </button>
+          </a>
         </div>
       </header>
 
-      {/* 2. Control Groups Section matching image.png */}
+      {/* 2. Upgraded Studio Control Bars (Full-Width Balanced Distribution with Zero Middle Gaps) */}
       <div className={cn(
-        "border-b px-2.5 py-1 flex flex-col gap-1 shrink-0 transition-colors",
-        isBlue ? "bg-[#07162c] border-[#1d4ed8]" : (isDark ? "bg-[#14202d] border-[#233449]" : "bg-[#071b1f] border-[#359FA0]/35")
+        "border-b px-3 py-1.5 flex flex-col gap-1.5 shrink-0 transition-colors",
+        isBlue
+          ? "bg-gradient-to-b from-[#081933] to-[#061326] border-[#1d4ed8] shadow-[0_4px_16px_rgba(7,21,43,0.6)]"
+          : (isDark
+            ? "bg-gradient-to-b from-[#162333] to-[#121d2a] border-[#26384f]"
+            : "bg-gradient-to-b from-[#081f24] to-[#06181c] border-[#359FA0]/45 shadow-[0_4px_16px_rgba(6,24,28,0.5)]")
       )}>
-        {/* Row 1: Mode, Theme, Generation Options, Application */}
-        <div className="flex items-center gap-1.5 flex-wrap w-full py-0.5">
+        {/* Row 1: Mode, Theme, Keyword Style, Generation Options, Application — Stretches 100% width with zero gap */}
+        <div className="flex items-stretch justify-between gap-2 flex-wrap xl:flex-nowrap w-full">
           {/* Mode Group */}
-          <fieldset className={cn("border rounded px-1.5 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_6px_rgba(37,99,235,0.3)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_6px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Mode</legend>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_8px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_8px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Mode</legend>
             <button 
               type="button"
               onClick={() => setMode('all')}
@@ -992,7 +1053,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             <button 
               type="button"
               onClick={() => setMode('image')}
-              title={`Show Image assets (JPG, PNG, WebP) - ${imageFilesCount} files`}
+              title={`Show Image & PSD assets (JPG, PNG, WebP, PSD) - ${imageFilesCount} files`}
               className={cn(
                 "px-2 py-0.5 rounded text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap flex items-center gap-1",
                 mode === 'image' 
@@ -1000,7 +1061,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                   : (isBlue ? "bg-[#091b38] text-blue-200 border border-[#1d4ed8] hover:bg-[#102b54]" : (isDark ? "bg-[#1b2737] text-white border border-[#30445a] hover:bg-slate-800" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white"))
               )}
             >
-              <span>Image</span>
+              <span>Image / PSD</span>
               <span className="text-[9.5px] opacity-85 font-mono font-normal">({imageFilesCount})</span>
             </button>
             <button 
@@ -1050,25 +1111,25 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           </fieldset>
 
           {/* Theme Group (Teal #359FA0, Dark, System / Blue) */}
-          <fieldset className={cn("border rounded px-1.5 py-0.5 flex items-center gap-0.5 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_6px_rgba(37,99,235,0.3)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/60 bg-[#071d22]/90 shadow-[0_1px_6px_rgba(53,159,160,0.3)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Theme</legend>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_8px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/60 bg-[#071d22]/95 shadow-[0_2px_8px_rgba(53,159,160,0.25)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Theme</legend>
             <button 
               type="button"
               onClick={() => setTheme('teal')}
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold",
+                "px-2.5 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold flex-1 text-center",
                 theme === 'teal' || (!isBlue && theme !== 'dark')
                   ? "bg-[#359FA0] text-black shadow-md font-extrabold" 
                   : "bg-[#0b1c22] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#122e37]"
               )}
             >
-              Teal (#359FA0)
+              Teal
             </button>
             <button 
               type="button"
               onClick={() => setTheme('dark')}
               className={cn(
-                "px-1.5 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold",
+                "px-2.5 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold flex-1 text-center",
                 theme === 'dark' 
                   ? "bg-[#1b2737] text-white border border-[#38bdf8] shadow-[0_0_8px_rgba(56,189,248,0.35)]" 
                   : (isBlue 
@@ -1082,7 +1143,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               type="button"
               onClick={() => setTheme('system')}
               className={cn(
-                "px-1.5 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold",
+                "px-2.5 py-0.5 rounded text-[11px] transition-all cursor-pointer whitespace-nowrap font-bold flex-1 text-center",
                 isBlue 
                   ? "bg-gradient-to-r from-blue-600 via-blue-500 to-indigo-600 text-white border border-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.65)]" 
                   : "bg-[#0c2328] text-teal-200 border border-[#359FA0]/30 hover:bg-[#13373e] hover:text-white"
@@ -1092,11 +1153,11 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             </button>
           </fieldset>
 
-          {/* Keyword Style Group: Single Keyword, Double Keyword (e.g. "happy birthday"), Mixed */}
-          <fieldset className={cn("border rounded px-1.5 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap whitespace-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_6px_rgba(37,99,235,0.3)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_6px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap flex items-center gap-1", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>
+          {/* Keyword Style Group: Single Keyword, Double Keyword, Mixed */}
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit whitespace-nowrap transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_8px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_8px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap flex items-center gap-1", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>
               <Tag size={10} className="text-amber-400" />
-              <span>Keyword Style (কীওয়ার্ড ধরন)</span>
+              <span>Keyword Style</span>
             </legend>
             <button 
               type="button"
@@ -1106,7 +1167,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               }}
               title="Mixed Keywords: Generates both high-converting 2-word phrases (e.g. 'happy birthday') and single words"
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95",
+                "px-2.5 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95 flex-1 text-center",
                 (!settings.keywordStyle || settings.keywordStyle === 'mixed') && !settings.singleWordKeywords
                   ? "bg-[#22c55e] text-white shadow-xs ring-1 ring-emerald-300"
                   : (isBlue ? "bg-[#091b38] text-blue-200 border border-[#1d4ed8] hover:bg-[#102b54]" : (isDark ? "bg-[#1b2737] text-white border border-[#30445a] hover:bg-slate-800" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white"))
@@ -1122,7 +1183,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               }}
               title="Single Keywords Only: Strictly 1-word tags (e.g. 'happy', 'birthday', 'party')"
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95",
+                "px-2.5 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95 flex-1 text-center",
                 settings.keywordStyle === 'single' || settings.singleWordKeywords
                   ? "bg-[#0284c7] text-white shadow-xs ring-1 ring-sky-300"
                   : (isBlue ? "bg-[#091b38] text-blue-200 border border-[#1d4ed8] hover:bg-[#102b54]" : (isDark ? "bg-[#1b2737] text-white border border-[#30445a] hover:bg-slate-800" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white"))
@@ -1138,21 +1199,21 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               }}
               title="Double Keywords: Strictly 2-word compound phrases (e.g. 'happy birthday', 'birthday party', 'festive cake') - never split!"
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95",
+                "px-2.5 py-0.5 rounded text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap active:scale-95 flex-1 text-center",
                 settings.keywordStyle === 'double'
                   ? "bg-amber-500 text-white shadow-xs ring-1 ring-amber-300"
                   : (isBlue ? "bg-[#091b38] text-blue-200 border border-[#1d4ed8] hover:bg-[#102b54]" : (isDark ? "bg-[#1b2737] text-white border border-[#30445a] hover:bg-slate-800" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white"))
               )}
             >
-              Double (2-Words) ✨
+              Double (2-Words)
             </button>
           </fieldset>
 
-          {/* Generation Options Group (Crystal-clear light white text, no warning icons) */}
-          <fieldset className={cn("border rounded px-1.5 py-0.5 flex items-center gap-2 shrink-0 flex-nowrap whitespace-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_6px_rgba(37,99,235,0.3)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_6px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Generation Options</legend>
+          {/* Generation Options Group (Clean 4-item bar; Batch, Auto Retry, PNG Isolated, Refine PNG BG moved inside Settings) */}
+          <fieldset className={cn("border rounded-lg px-3 py-1 flex items-center justify-between gap-2.5 flex-1 min-w-fit whitespace-nowrap transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_8px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_8px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Generation Options</legend>
             
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
+            <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none whitespace-nowrap text-white font-semibold">
               <input 
                 type="checkbox" 
                 checked={genOptions.description}
@@ -1162,7 +1223,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               <span className="whitespace-nowrap text-white font-semibold">Description</span>
             </label>
 
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
+            <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none whitespace-nowrap text-white font-semibold">
               <input 
                 type="checkbox" 
                 checked={genOptions.filenameHint}
@@ -1172,7 +1233,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               <span className="whitespace-nowrap text-white font-semibold">Filename Hint</span>
             </label>
 
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
+            <label className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none whitespace-nowrap text-white font-semibold">
               <input 
                 type="checkbox" 
                 checked={genOptions.autoEmbed}
@@ -1182,57 +1243,55 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               <span className="whitespace-nowrap text-white font-semibold">Auto Embed</span>
             </label>
 
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
+            <label
+              className="flex items-center gap-1.5 text-[11px] cursor-pointer select-none whitespace-nowrap text-white font-semibold px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/50 hover:bg-emerald-500/25 transition-colors"
+              title="চেকমার্ক দিলে টাইটেল অনুযায়ী ফাইলের নাম অটো পরিবর্তন হবে। চেকমার্ক না দিলে ফাইলের নাম পরিবর্তন হবে না।"
+            >
               <input 
                 type="checkbox" 
-                checked={genOptions.autoRetry}
-                onChange={(e) => setGenOptions(prev => ({ ...prev, autoRetry: e.target.checked }))}
-                className="w-3.5 h-3.5 rounded accent-amber-500 cursor-pointer"
+                checked={settings.autoSyncFilenameWithTitle !== false}
+                onChange={(e) => {
+                  const checked = e.target.checked;
+                  setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: checked }));
+                  if (checked) {
+                    setTimeout(() => {
+                      try {
+                        renameAllByTitle();
+                      } catch {}
+                    }, 30);
+                  } else {
+                    setFiles(prev => prev.map(f => ({
+                      ...f,
+                      filename: f.originalFilename || (f as any).initialDiskFilename || f.filename
+                    })));
+                  }
+                }}
+                className="w-3.5 h-3.5 rounded accent-[#22c55e] cursor-pointer"
               />
-              <span className="whitespace-nowrap text-white font-semibold">Auto Retry</span>
-            </label>
-
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
-              <input 
-                type="checkbox" 
-                checked={genOptions.pngIsolated}
-                onChange={(e) => setGenOptions(prev => ({ ...prev, pngIsolated: e.target.checked }))}
-                className="w-3.5 h-3.5 rounded accent-amber-500 cursor-pointer"
-              />
-              <span className="whitespace-nowrap text-white font-semibold">PNG Isolated</span>
-            </label>
-
-            <label className="flex items-center gap-1 text-[11px] cursor-pointer select-none whitespace-nowrap shrink-0 text-white font-semibold">
-              <input 
-                type="checkbox" 
-                checked={genOptions.refinePngBg}
-                onChange={(e) => setGenOptions(prev => ({ ...prev, refinePngBg: e.target.checked }))}
-                className="w-3.5 h-3.5 rounded accent-slate-400 cursor-pointer"
-              />
-              <span className="whitespace-nowrap text-white font-semibold">Refine PNG BG</span>
+              <span className="whitespace-nowrap text-emerald-200 font-bold">Auto Rename</span>
             </label>
           </fieldset>
 
           {/* Application Group */}
-          <fieldset className={cn("border rounded px-1.5 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_6px_rgba(37,99,235,0.3)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_6px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Application</legend>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_8px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_8px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Application</legend>
             <button 
               type="button"
               onClick={() => setIsSettingsOpen(true)}
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap",
+                "px-2.5 py-0.5 rounded text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap flex-1 text-center",
                 isBlue 
                   ? "bg-[#091b38] text-white border border-[#1d4ed8] hover:bg-[#102b54]" 
                   : (isDark ? "bg-[#172535] text-white border border-[#0284c7] hover:bg-[#203247]" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white")
               )}
             >
-              Settings
+              Settings ({settings.concurrency || 2}x)
             </button>
             <button 
               type="button"
               onClick={() => setIsContactOpen(true)}
               className={cn(
-                "px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap",
+                "px-2.5 py-0.5 rounded text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap flex-1 text-center",
                 isBlue 
                   ? "bg-[#091b38] text-white border border-[#1d4ed8] hover:bg-[#102b54]" 
                   : (isDark ? "bg-[#172535] text-white border border-[#0284c7] hover:bg-[#203247]" : "bg-[#0c282e] text-[#359FA0] border border-[#359FA0]/40 hover:bg-[#123840] hover:text-white")
@@ -1243,8 +1302,8 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           </fieldset>
         </div>
 
-        {/* Row 2: Input, Processing, Export, Utilities - Clean, compact buttons with zero scrollbars */}
-        <div className="flex items-center gap-1.5 flex-wrap xl:flex-nowrap overflow-x-hidden w-full py-1 shrink-0">
+        {/* Row 2: Input, Processing, Target SEO, Export, Embed Metadata — Stretches 100% width with zero gap */}
+        <div className="flex items-stretch justify-between gap-2 flex-wrap xl:flex-nowrap w-full py-0.5 shrink-0">
           {/* Input Group */}
           {(() => {
             let inIframe = false;
@@ -1267,8 +1326,8 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             })();
 
             return (
-              <fieldset className={cn("border rounded px-2 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_4px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_4px_rgba(53,159,160,0.25)]"))}>
-                <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Input</legend>
+              <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_6px_rgba(37,99,235,0.2)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_6px_rgba(53,159,160,0.2)]"))}>
+                <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Input</legend>
                 {useNativeFileInput ? (
                   <label 
                     htmlFor="file-upload"
@@ -1340,41 +1399,19 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                   <ExternalLink size={11} strokeWidth={2.2} />
                   <span>NEW TAB</span>
                 </a>
-                {folderName && (
-                  <button
-                    type="button"
-                    onClick={() => handleDirectorySelect()}
-                    title={directoryHandle ? `Direct Disk Write Active: ${folderName}` : `Loaded: ${folderName} (Click to connect disk folder)`}
-                    className={cn(
-                      "px-2 py-0.5 h-7 rounded font-mono text-[10.5px] font-bold flex items-center gap-1 shrink-0 animate-in fade-in cursor-pointer",
-                      directoryHandle
-                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
-                        : "bg-amber-500/20 text-amber-300 border border-amber-500/50"
-                    )}
-                  >
-                    <FolderCheck size={12} className={directoryHandle ? "text-emerald-400 shrink-0" : "text-amber-400 shrink-0"} />
-                    <span className="truncate max-w-[130px]">{folderName}</span>
-                    <span className={cn(
-                      "text-[8.5px] px-1 rounded ml-0.5",
-                      directoryHandle ? "bg-emerald-500/40 text-emerald-200" : "bg-amber-500/40 text-amber-200"
-                    )}>
-                      {directoryHandle ? 'DISK LINKED' : 'CONNECT DISK'}
-                    </span>
-                  </button>
-                )}
               </fieldset>
             );
           })()}
 
           {/* Processing Group */}
-          <fieldset className={cn("border rounded px-2 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_4px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_4px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Processing</legend>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_6px_rgba(37,99,235,0.2)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_6px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Processing</legend>
             {isGenerating ? (
               <button 
                 type="button"
                 onClick={handleStopGeneration}
                 title="Stop metadata generation immediately"
-                className="px-2.5 py-1 h-7 bg-[#dc2626] hover:bg-[#b91c1c] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center gap-1 animate-pulse"
+                className="px-2.5 py-1 h-7 bg-[#dc2626] hover:bg-[#b91c1c] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center justify-center gap-1 animate-pulse flex-1"
               >
                 <Square size={11} fill="currentColor" />
                 <span>Stop</span>
@@ -1385,7 +1422,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                 onClick={() => startGeneration()}
                 disabled={files.length === 0}
                 title={`Generate metadata for ${currentModeFiles.length > 0 ? currentModeFiles.length : files.length} files in workspace`}
-                className="px-2.5 py-1 h-7 bg-[#22c55e] hover:bg-[#16a34a] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all disabled:opacity-50 shadow-2xs whitespace-nowrap flex items-center gap-1"
+                className="px-2.5 py-1 h-7 bg-[#22c55e] hover:bg-[#16a34a] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all disabled:opacity-50 shadow-2xs whitespace-nowrap flex items-center justify-center gap-1 flex-1"
               >
                 <Play size={11} fill="currentColor" />
                 <span>Start</span>
@@ -1394,7 +1431,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
             <button 
               type="button"
               onClick={() => setIsPaused(!isPaused)}
-              className="px-2.5 py-1 h-7 bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center gap-1"
+              className="px-2.5 py-1 h-7 bg-[#f59e0b] hover:bg-[#d97706] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center justify-center gap-1 flex-1"
             >
               <Pause size={11} fill="currentColor" />
               <span>{isPaused ? 'Resume' : 'Pause'}</span>
@@ -1408,7 +1445,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                 setTimeout(() => startGeneration(), 80);
               }}
               disabled={isGenerating || files.length === 0}
-              className="px-2.5 py-1 h-7 bg-[#06b6d4] hover:bg-[#0891b2] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all disabled:opacity-50 shadow-2xs whitespace-nowrap flex items-center gap-1"
+              className="px-2.5 py-1 h-7 bg-[#06b6d4] hover:bg-[#0891b2] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all disabled:opacity-50 shadow-2xs whitespace-nowrap flex items-center justify-center gap-1 flex-1"
             >
               <RefreshCw size={11} className={isGenerating ? "animate-spin" : ""} />
               <span>Retry</span>
@@ -1417,7 +1454,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
               type="button"
               onClick={clearAll}
               title={`Clear ${mode.toUpperCase()} files from workspace`}
-              className="px-2.5 py-1 h-7 bg-[#ef4444] hover:bg-[#dc2626] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center gap-1"
+              className="px-2.5 py-1 h-7 bg-[#ef4444] hover:bg-[#dc2626] text-white font-bold text-[11px] rounded cursor-pointer active:scale-95 transition-all shadow-2xs whitespace-nowrap flex items-center justify-center gap-1 flex-1"
             >
               <Trash2 size={11} />
               <span>Clear</span>
@@ -1425,8 +1462,8 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           </fieldset>
 
           {/* Target Marketplace SEO Group */}
-          <fieldset className={cn("border rounded px-2 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_4px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_4px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 flex items-center gap-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_6px_rgba(37,99,235,0.2)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_6px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 flex items-center gap-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>
               <Globe size={10} className="text-cyan-400" />
               <span>Target SEO</span>
             </legend>
@@ -1439,7 +1476,7 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                 showNotification(`AI SEO Target switched to ${e.target.selectedOptions[0]?.text || nextM}. Rank #1 metadata directives active.`, 'success');
               }}
               className={cn(
-                "text-[11px] font-bold px-2 py-0.5 h-7 rounded cursor-pointer focus:outline-none transition-colors max-w-[150px]",
+                "text-[11px] font-bold px-2 py-0.5 h-7 rounded cursor-pointer focus:outline-none transition-colors w-full",
                 isBlue 
                   ? "bg-[#091b38] border border-[#1d4ed8] text-white" 
                   : (isDark ? "bg-[#1b2737] border border-slate-600 text-white" : "bg-[#0c282e] border border-[#359FA0]/40 text-[#f0fdfa]")
@@ -1464,14 +1501,14 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
           </fieldset>
 
           {/* Export Group */}
-          <fieldset className={cn("border rounded px-2 py-0.5 flex items-center gap-1 shrink-0 flex-nowrap transition-colors", isBlue ? "border-[#2563eb] bg-[#0c2246]/95 shadow-[0_1px_4px_rgba(37,99,235,0.25)]" : (isDark ? "border-[#334b68] bg-[#162332]/90" : "border-[#359FA0]/50 bg-[#092226]/95 shadow-[0_1px_4px_rgba(53,159,160,0.25)]"))}>
-            <legend className={cn("text-[10px] font-bold px-1 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-white" : "text-[#359FA0]"))}>Export</legend>
+          <fieldset className={cn("border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all", isBlue ? "border-[#2563eb]/90 bg-[#0c2246]/95 shadow-[0_2px_6px_rgba(37,99,235,0.2)]" : (isDark ? "border-[#334b68] bg-[#162332]/95" : "border-[#359FA0]/55 bg-[#092226]/95 shadow-[0_2px_6px_rgba(53,159,160,0.2)]"))}>
+            <legend className={cn("text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap", isBlue ? "text-cyan-200" : (isDark ? "text-sky-200" : "text-[#359FA0]"))}>Export</legend>
             <span className={cn("text-[10.5px] font-bold whitespace-nowrap", isBlue ? "text-white" : (isDark ? "text-white" : "text-[#f0fdfa]"))}>CSV:</span>
             <select 
               value={selectedExportSite}
               onChange={(e) => setSelectedExportSite(e.target.value)}
               className={cn(
-                "text-[11px] font-semibold px-2 py-0.5 h-7 rounded cursor-pointer focus:outline-none transition-colors max-w-[130px]",
+                "text-[11px] font-semibold px-2 py-0.5 h-7 rounded cursor-pointer focus:outline-none transition-colors flex-1 min-w-[115px]",
                 isBlue 
                   ? "bg-[#091b38] border border-[#1d4ed8] text-white" 
                   : (isDark ? "bg-[#1b2737] border border-slate-600 text-white" : "bg-[#0c282e] border border-[#359FA0]/40 text-[#f0fdfa]")
@@ -1511,13 +1548,13 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
 
           {/* Dedicated Embed Metadata Action Group */}
           <fieldset className={cn(
-            "border rounded px-2 py-0.5 flex items-center gap-1.5 shrink-0 flex-nowrap transition-colors",
+            "border rounded-lg px-2.5 py-1 flex items-center justify-between gap-1.5 flex-1 min-w-fit transition-all",
             isBlue 
-              ? "border-emerald-500/80 bg-[#082832]/90 shadow-[0_1px_8px_rgba(16,185,129,0.3)]" 
-              : (isDark ? "border-emerald-500/70 bg-[#0f2d27]/80" : "border-[#359FA0]/70 bg-[#072428]/95 shadow-[0_1px_8px_rgba(53,159,160,0.3)]")
+              ? "border-emerald-500/80 bg-[#082832]/95 shadow-[0_2px_10px_rgba(16,185,129,0.28)]" 
+              : (isDark ? "border-emerald-500/70 bg-[#0f2d27]/90" : "border-[#359FA0]/75 bg-[#072428]/95 shadow-[0_2px_10px_rgba(53,159,160,0.28)]")
           )}>
             <legend className={cn(
-              "text-[10px] font-black px-1.5 whitespace-nowrap flex items-center gap-1",
+              "text-[10px] font-black uppercase tracking-wider px-1.5 whitespace-nowrap flex items-center gap-1",
               isBlue ? "text-emerald-300" : (isDark ? "text-emerald-300" : "text-[#359FA0]")
             )}>
               <Sparkles size={11} className="text-[#359FA0] animate-pulse" />

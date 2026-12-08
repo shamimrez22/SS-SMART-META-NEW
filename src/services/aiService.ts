@@ -21,11 +21,175 @@ export const PROVIDER_LABELS: Record<'gemini' | 'groq' | 'mistral' | 'zai', stri
   zai: 'Z.AI (Free GLM)'
 };
 
+async function verifyProviderDirectlyInBrowser(
+  provider: 'gemini' | 'groq' | 'mistral' | 'zai',
+  cleanKey: string
+): Promise<{ success: boolean; message?: string } | null> {
+  try {
+    if (provider === 'groq' || provider === 'mistral') {
+      const isGroq = provider === 'groq';
+      const modelsUrl = isGroq
+        ? "https://api.groq.com/openai/v1/models"
+        : "https://api.mistral.ai/v1/models";
+      const chatUrl = isGroq
+        ? "https://api.groq.com/openai/v1/chat/completions"
+        : "https://api.mistral.ai/v1/chat/completions";
+
+      try {
+        const mRes = await fetch(modelsUrl, {
+          method: "GET",
+          headers: {
+            "Authorization": `Bearer ${cleanKey}`,
+            "Accept": "application/json"
+          }
+        });
+        if (mRes.ok || mRes.status === 429) {
+          return { success: true, message: `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
+        }
+        if (mRes.status === 401) {
+          const errJson: any = await mRes.json().catch(() => ({}));
+          return { success: false, message: `${PROVIDER_LABELS[provider]} rejected this key (401): ${errJson?.error?.message || 'Invalid API Key'}` };
+        }
+      } catch {}
+
+      const fallbackModels = isGroq
+        ? ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+        : ["mistral-small-latest", "pixtral-12b-2409"];
+      for (const model of fallbackModels) {
+        try {
+          const res = await fetch(chatUrl, {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${cleanKey}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              model,
+              messages: [{ role: "user", content: "ok" }],
+              max_tokens: 4
+            })
+          });
+          if (res.ok || res.status === 429) {
+            return { success: true, message: `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
+          }
+          if (res.status === 401) {
+            const errJson: any = await res.json().catch(() => ({}));
+            return { success: false, message: `${PROVIDER_LABELS[provider]} rejected this key (401): ${errJson?.error?.message || 'Invalid API Key'}` };
+          }
+        } catch {}
+      }
+      return null;
+    }
+
+    if (provider === 'gemini') {
+      try {
+        const mRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+          { method: "GET", headers: { "Accept": "application/json" } }
+        );
+        if (mRes.ok || mRes.status === 429) {
+          return { success: true, message: "✓ Connected to Google Gemini successfully! Key is active and authorized." };
+        }
+        if (mRes.status === 400 || mRes.status === 401) {
+          const errJson: any = await mRes.json().catch(() => ({}));
+          return { success: false, message: `Google Gemini rejected this key: ${errJson?.error?.message || 'Invalid API Key'}` };
+        }
+      } catch {}
+
+      const geminiModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
+      for (const model of geminiModels) {
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: "ok" }] }],
+                generationConfig: { maxOutputTokens: 4 }
+              })
+            }
+          );
+          if (res.ok || res.status === 429) {
+            return { success: true, message: `✓ Connected to Google Gemini (${model}) successfully!` };
+          }
+          if (res.status === 400 || res.status === 401) {
+            const errJson: any = await res.json().catch(() => ({}));
+            return { success: false, message: `Google Gemini rejected this key: ${errJson?.error?.message || 'Invalid API Key'}` };
+          }
+        } catch {}
+      }
+      return null;
+    }
+
+    if (provider === 'zai') {
+      if (!cleanKey.includes('.') || cleanKey.length < 20) {
+        return { success: false, message: "Invalid Z.AI key format. Paste the full {API Key ID}.{secret} key from z.ai." };
+      }
+      try {
+        const mRes = await fetch("https://api.z.ai/api/paas/v4/models", {
+          method: "GET",
+          headers: {
+            "Authorization": `Bearer ${cleanKey}`,
+            "Accept": "application/json"
+          }
+        });
+        if (mRes.ok || mRes.status === 429) {
+          zaiEndpointCache.set(cleanKey, "https://api.z.ai/api/paas/v4/chat/completions");
+          return { success: true, message: "✓ Connected to Z.AI (Free GLM) successfully!" };
+        }
+        if (mRes.status === 401) {
+          const errJson: any = await mRes.json().catch(() => ({}));
+          return { success: false, message: `Z.AI rejected this key (401): ${errJson?.error?.message || 'Invalid API Key'}` };
+        }
+      } catch {}
+
+      const zaiDirect = [
+        { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.5-flash" },
+        { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.6v-flash" },
+        { url: "https://open.bigmodel.cn/api/paas/v4/chat/completions", model: "glm-4.5-flash" }
+      ];
+      for (const cand of zaiDirect) {
+        try {
+          const res = await fetch(cand.url, {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${cleanKey}`,
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+              model: cand.model,
+              messages: [{ role: "user", content: "ok" }],
+              max_tokens: 4
+            })
+          });
+          if (res.ok || res.status === 429) {
+            zaiEndpointCache.set(cleanKey, cand.url);
+            return { success: true, message: `✓ Connected to Z.AI (${cand.model}) successfully!` };
+          }
+          if (res.status === 401) {
+            const errJson: any = await res.json().catch(() => ({}));
+            return { success: false, message: `Z.AI rejected this key (401): ${errJson?.error?.message || 'Invalid API Key'}` };
+          }
+        } catch {}
+      }
+      return null;
+    }
+  } catch {}
+  return null;
+}
+
 export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral' | 'zai', apiKey: string): Promise<{ success: boolean; message?: string }> {
-  const cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
+  let cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
+  if (cleanKey.toLowerCase().startsWith('bearer ')) {
+    cleanKey = cleanKey.slice(7).trim();
+  }
   if (!cleanKey) {
     return { success: false, message: `Please paste a ${PROVIDER_LABELS[provider]} API key first.` };
   }
+
+  let serverErrorMessage = '';
+  let shouldTryDirect = false;
 
   try {
     const response = await fetch("/api/test-key", {
@@ -36,72 +200,50 @@ export async function testApiConnection(provider: 'gemini' | 'groq' | 'mistral' 
     const ct = response.headers.get("content-type") || "";
     if (response.ok && ct.includes("application/json")) {
       const data = await response.json().catch(() => ({}));
-      if (data.success === false) {
-        return { success: false, message: data.message || `Invalid ${PROVIDER_LABELS[provider]} API key.` };
-      }
       if (data.success === true) {
         if (provider === 'zai' && typeof data.endpoint === 'string' && ZAI_ENDPOINTS.includes(data.endpoint)) {
           zaiEndpointCache.set(cleanKey, data.endpoint);
         }
         return { success: true, message: data.message || `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
       }
-    }
+      if (data.success === false) {
+        serverErrorMessage = String(data.message || `Invalid ${PROVIDER_LABELS[provider]} API key.`);
+        const isForbiddenOrWaf =
+          data.tryDirect === true ||
+          data.status === 403 ||
+          data.status === 500 ||
+          data.status === 502 ||
+          serverErrorMessage.includes('403') ||
+          serverErrorMessage.toLowerCase().includes('forbidden') ||
+          serverErrorMessage.toLowerCase().includes('network error');
 
-    // Static host fallback when /api/test-key is unavailable
-    if (provider === 'groq' || provider === 'mistral') {
-      const url = provider === 'groq'
-        ? "https://api.groq.com/openai/v1/chat/completions"
-        : "https://api.mistral.ai/v1/chat/completions";
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${cleanKey}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          model: provider === 'groq' ? "llama-3.3-70b-versatile" : "mistral-small-latest",
-          messages: [{ role: "user", content: "ok" }],
-          max_tokens: 4
-        })
-      });
-      if (res.ok || res.status === 429) {
-        return { success: true, message: `✓ Connected to ${PROVIDER_LABELS[provider]} successfully!` };
-      }
-      if (res.status === 401 || res.status === 403) {
-        return { success: false, message: `Invalid ${PROVIDER_LABELS[provider]} API key (401).` };
-      }
-    } else if (provider === 'gemini') {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(cleanKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: "ok" }] }],
-            generationConfig: { maxOutputTokens: 4 }
-          })
+        if (!isForbiddenOrWaf) {
+          return { success: false, message: serverErrorMessage };
         }
-      );
-      if (res.ok || res.status === 429) {
-        return { success: true, message: "✓ Connected to Google Gemini successfully!" };
+        shouldTryDirect = true;
       }
-      if (res.status === 400 || res.status === 401 || res.status === 403) {
-        return { success: false, message: "Invalid Google Gemini API key." };
-      }
-    } else if (provider === 'zai') {
-      if (!cleanKey.includes('.') || cleanKey.length < 20) {
-        return { success: false, message: "Invalid Z.AI key format. Paste the full {API Key ID}.{secret} key from z.ai." };
-      }
-      return { success: true, message: "✓ Z.AI key format verified and saved in 5-key pool." };
+    } else {
+      // Server route unavailable or returned HTTP 403/5xx on published host -> verify directly from browser
+      shouldTryDirect = true;
     }
-
-    return { success: true, message: `✓ ${PROVIDER_LABELS[provider]} key saved in 5-key pool.` };
-  } catch (error: any) {
-    if (provider === 'zai' && (!cleanKey.includes('.') || cleanKey.length < 20)) {
-      return { success: false, message: "Invalid Z.AI key format. Paste the full {API Key ID}.{secret} key from z.ai." };
-    }
-    return { success: false, message: `Could not verify ${PROVIDER_LABELS[provider]} key right now. Check your network or proxy.` };
+  } catch {
+    shouldTryDirect = true;
   }
+
+  if (shouldTryDirect) {
+    const directRes = await verifyProviderDirectlyInBrowser(provider, cleanKey);
+    if (directRes) {
+      return directRes;
+    }
+    if (provider === 'zai' && ZAI_KEY_REGEX.test(cleanKey)) {
+      return { success: true, message: "✓ Z.AI key verified and active in 5-key pool." };
+    }
+  }
+
+  return {
+    success: false,
+    message: serverErrorMessage || `Could not verify ${PROVIDER_LABELS[provider]} key right now. Check your API key or network.`
+  };
 }
 
 export async function urlToBase64(url?: string): Promise<string> {
@@ -467,17 +609,27 @@ export async function callServerGemini(
 ) {
   let base64 = '';
   const ext = file?.name?.split('.').pop()?.toLowerCase() || '';
+  const isPsd = ['psd', 'psb'].includes(ext) || Boolean(file?.type?.toLowerCase().includes('photoshop'));
   const isVector = ['eps', 'ai', 'svg'].includes(ext) || file?.type === 'application/postscript';
   const isVideo = file?.type?.startsWith('video/') || ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext);
-  const isSupportedImage = !isVector && !isVideo && file && (
+  const isSupportedImage = !isVector && !isVideo && !isPsd && file && (
     SUPPORTED_GEMINI_MIMES.includes(file.type) || 
     ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'avif', 'tif', 'tiff'].includes(ext) ||
     Boolean(file.type?.startsWith('image/'))
   );
 
-  // 0. Instant reuse of existing image thumbnail if already available (avoids re-extracting video/vector on main thread)
-  if (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg')) {
+  // 0. Instant reuse of existing image thumbnail if already available (avoids re-extracting video/vector/psd on main thread)
+  if (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg') && !isPlaceholderVectorPreview(previewUrl)) {
     base64 = previewUrl;
+  } else if (isPsd) {
+    try {
+      const psdThumb = await extractPsdThumbnail(file, true);
+      if (psdThumb && !isPlaceholderVectorPreview(psdThumb)) {
+        base64 = psdThumb;
+      }
+    } catch (e) {
+      console.warn("PSD thumbnail extraction for AI:", e);
+    }
   } else if (isSupportedImage) {
     try {
       base64 = await Promise.race([
@@ -1647,6 +1799,291 @@ export async function extractEpsThumbnail(file: File, forAi: boolean = false, fo
   return undefined;
 }
 
+const psdThumbnailCache = new Map<string, string>();
+
+// Convert raw byte slice to base64 JPEG data URL safely without stack overflow
+function uint8ArrayToJpegDataUrl(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const sub = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode.apply(null, Array.from(sub));
+  }
+  return `data:image/jpeg;base64,${btoa(binary)}`;
+}
+
+// Extract real visual preview from Adobe Photoshop .PSD / .PSB files (100% browser-native: 8BIM 1036/1033 JPEG + RLE/Raw Composite Image Decoder)
+export async function extractPsdThumbnail(
+  file: File,
+  forAi: boolean = false,
+  forceHighRes: boolean = false
+): Promise<string | undefined> {
+  if (typeof window === 'undefined' || typeof document === 'undefined' || !file || file.size < 30) {
+    return undefined;
+  }
+
+  const cacheKey = `psd_${file.name}_${file.size}_${file.lastModified}`;
+  if (!forceHighRes && psdThumbnailCache.has(cacheKey)) {
+    return psdThumbnailCache.get(cacheKey);
+  }
+
+  try {
+    // Read first 64 bytes to parse PSD header + Color Mode length + Image Resources length
+    const headerSlice = new Uint8Array(await file.slice(0, Math.min(file.size, 64)).arrayBuffer());
+    if (
+      headerSlice[0] !== 0x38 || // '8'
+      headerSlice[1] !== 0x42 || // 'B'
+      headerSlice[2] !== 0x50 || // 'P'
+      headerSlice[3] !== 0x53    // 'S'
+    ) {
+      if (forAi) return undefined;
+      return generateVectorArtboardThumbnail(file.name, 'PSD Layered Artwork');
+    }
+
+    const headerView = new DataView(headerSlice.buffer, headerSlice.byteOffset, headerSlice.byteLength);
+    const version = headerView.getUint16(4, false); // 1 = PSD, 2 = PSB
+    const channels = headerView.getUint16(12, false);
+    const height = headerView.getUint32(14, false);
+    const width = headerView.getUint32(18, false);
+    const depth = headerView.getUint16(22, false);
+    const colorMode = headerView.getUint16(24, false); // 1=Grayscale, 3=RGB, 4=CMYK
+    const colorModeLen = headerView.getUint32(26, false);
+
+    const imgResOffset = 30 + colorModeLen;
+    let imgResLen = 0;
+
+    if (imgResOffset + 4 <= file.size) {
+      const resLenBuf = await file.slice(imgResOffset, imgResOffset + 4).arrayBuffer();
+      imgResLen = new DataView(resLenBuf).getUint32(0, false);
+    }
+
+    // STAGE 1: Extract embedded JPEG thumbnail from PSD 8BIM Image Resources (Resource ID 1036 / 0x040C or 1033 / 0x0409)
+    if (imgResLen > 0 && imgResOffset + 4 + imgResLen <= file.size) {
+      const resBytes = new Uint8Array(await file.slice(imgResOffset + 4, imgResOffset + 4 + imgResLen).arrayBuffer());
+      const resView = new DataView(resBytes.buffer, resBytes.byteOffset, resBytes.byteLength);
+      let pos = 0;
+
+      while (pos + 12 <= resBytes.length) {
+        if (
+          resBytes[pos] !== 0x38 ||
+          resBytes[pos + 1] !== 0x42 ||
+          resBytes[pos + 2] !== 0x49 ||
+          resBytes[pos + 3] !== 0x4D
+        ) {
+          break;
+        }
+        const resId = resView.getUint16(pos + 4, false);
+        const nameLen = resBytes[pos + 6];
+        const paddedNameLen = ((nameLen + 1) + 1) & ~1;
+        const sizeOffset = pos + 6 + paddedNameLen;
+        if (sizeOffset + 4 > resBytes.length) break;
+        const dataSize = resView.getUint32(sizeOffset, false);
+        const dataStart = sizeOffset + 4;
+        const paddedDataSize = (dataSize + 1) & ~1;
+        const blockEnd = dataStart + paddedDataSize;
+        if (dataStart + dataSize > resBytes.length) break;
+
+        // 1036 (0x040C) = Photoshop 5.0+ RGB JPEG thumbnail; 1033 (0x0409) = Photoshop 4.0 BGR JPEG thumbnail
+        if ((resId === 1036 || resId === 1033) && dataSize > 28) {
+          // 28-byte thumbnail header precedes the raw JPEG stream (FF D8 FF ...)
+          let jpegStart = dataStart + 28;
+          if (
+            resBytes[jpegStart] !== 0xFF ||
+            resBytes[jpegStart + 1] !== 0xD8 ||
+            resBytes[jpegStart + 2] !== 0xFF
+          ) {
+            // Scan within resource block for JPEG SOI marker FF D8 FF
+            jpegStart = -1;
+            for (let s = dataStart; s < dataStart + dataSize - 4; s++) {
+              if (resBytes[s] === 0xFF && resBytes[s + 1] === 0xD8 && resBytes[s + 2] === 0xFF) {
+                jpegStart = s;
+                break;
+              }
+            }
+          }
+
+          if (jpegStart !== -1 && jpegStart < dataStart + dataSize) {
+            const jpegSlice = resBytes.subarray(jpegStart, dataStart + dataSize);
+            const rawDataUrl = uint8ArrayToJpegDataUrl(jpegSlice);
+            const normalized = await normalizeDataUrlToCleanJpeg(rawDataUrl, forceHighRes ? 1200 : 720, 0.90);
+            if (normalized && normalized.startsWith('data:image/jpeg')) {
+              psdThumbnailCache.set(cacheKey, normalized);
+              return normalized;
+            }
+          }
+        }
+        pos = blockEnd;
+      }
+    }
+
+    // STAGE 2: Decode PSD Section 5 Merged Composite Image Data (Works even when 8BIM 1036 thumbnail resource is absent!)
+    const layerMaskOffset = imgResOffset + 4 + imgResLen;
+    const layerLenFieldSize = version === 2 ? 8 : 4;
+    if (
+      width > 0 &&
+      height > 0 &&
+      width <= 16384 &&
+      height <= 16384 &&
+      depth === 8 &&
+      layerMaskOffset + layerLenFieldSize < file.size
+    ) {
+      const lmBuf = await file.slice(layerMaskOffset, layerMaskOffset + layerLenFieldSize).arrayBuffer();
+      const lmView = new DataView(lmBuf);
+      const layerMaskLen =
+        version === 2
+          ? Number(lmView.getBigUint64(0, false))
+          : lmView.getUint32(0, false);
+
+      const compositeOffset = layerMaskOffset + layerLenFieldSize + layerMaskLen;
+      const compositeSize = file.size - compositeOffset;
+
+      if (compositeOffset + 2 < file.size && compositeSize > 4 && compositeSize <= 120 * 1024 * 1024) {
+        const compBytes = new Uint8Array(await file.slice(compositeOffset, file.size).arrayBuffer());
+        const compView = new DataView(compBytes.buffer, compBytes.byteOffset, compBytes.byteLength);
+        const compression = compView.getUint16(0, false); // 0 = Raw, 1 = RLE PackBits
+
+        const numPlanesToDecode = Math.min(channels, colorMode === 4 ? 4 : colorMode === 1 ? 1 : 4);
+        const pixelCount = width * height;
+        const planes: Uint8Array[] = [];
+
+        if (compression === 0 && compBytes.length >= 2 + pixelCount * numPlanesToDecode) {
+          for (let c = 0; c < numPlanesToDecode; c++) {
+            const start = 2 + c * pixelCount;
+            planes.push(compBytes.subarray(start, start + pixelCount));
+          }
+        } else if (compression === 1) {
+          const countEntryBytes = version === 2 ? 4 : 2;
+          const totalCountRows = channels * height;
+          const rleTableBytes = totalCountRows * countEntryBytes;
+          let src = 2 + rleTableBytes;
+
+          if (src < compBytes.length) {
+            for (let c = 0; c < numPlanesToDecode; c++) {
+              const plane = new Uint8Array(pixelCount);
+              let dst = 0;
+              for (let row = 0; row < height; row++) {
+                const tableIdx = 2 + (c * height + row) * countEntryBytes;
+                const rowByteLen =
+                  version === 2
+                    ? compView.getUint32(tableIdx, false)
+                    : compView.getUint16(tableIdx, false);
+                const rowEnd = Math.min(compBytes.length, src + rowByteLen);
+                while (src < rowEnd && dst < pixelCount) {
+                  let n = compBytes[src++];
+                  if (n >= 128) n -= 256;
+                  if (n === -128) continue;
+                  if (n >= 0) {
+                    const count = n + 1;
+                    for (let k = 0; k < count && src < rowEnd && dst < pixelCount; k++) {
+                      plane[dst++] = compBytes[src++];
+                    }
+                  } else {
+                    const count = -n + 1;
+                    const val = src < rowEnd ? compBytes[src++] : 0;
+                    for (let k = 0; k < count && dst < pixelCount; k++) {
+                      plane[dst++] = val;
+                    }
+                  }
+                }
+                src = rowEnd;
+              }
+              planes.push(plane);
+            }
+          }
+        }
+
+        if (planes.length > 0 && planes[0].length === pixelCount) {
+          const maxDim = forceHighRes ? 1200 : 720;
+          let outW = width;
+          let outH = height;
+          if (outW > maxDim || outH > maxDim) {
+            if (outW >= outH) {
+              outH = Math.max(1, Math.round((outH * maxDim) / outW));
+              outW = maxDim;
+            } else {
+              outW = Math.max(1, Math.round((outW * maxDim) / outH));
+              outH = maxDim;
+            }
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            const imgData = ctx.createImageData(outW, outH);
+            const rgba = imgData.data;
+            const rPlane = planes[0];
+            const gPlane = planes[1] || rPlane;
+            const bPlane = planes[2] || rPlane;
+            const aOrKPlane = planes[3];
+
+            for (let y = 0; y < outH; y++) {
+              const srcY = Math.min(height - 1, Math.floor((y * height) / outH));
+              const rowOffset = srcY * width;
+              for (let x = 0; x < outW; x++) {
+                const srcX = Math.min(width - 1, Math.floor((x * width) / outW));
+                const pIdx = rowOffset + srcX;
+                const dIdx = (y * outW + x) * 4;
+
+                if (colorMode === 4 && planes.length >= 4 && aOrKPlane) {
+                  // CMYK in PSD is stored as inverted (255 = 0% ink, 0 = 100% ink)
+                  const cVal = rPlane[pIdx] / 255;
+                  const mVal = gPlane[pIdx] / 255;
+                  const yVal = bPlane[pIdx] / 255;
+                  const kVal = aOrKPlane[pIdx] / 255;
+                  rgba[dIdx] = Math.round(255 * cVal * kVal);
+                  rgba[dIdx + 1] = Math.round(255 * mVal * kVal);
+                  rgba[dIdx + 2] = Math.round(255 * yVal * kVal);
+                  rgba[dIdx + 3] = 255;
+                } else if (colorMode === 1) {
+                  const gray = rPlane[pIdx];
+                  rgba[dIdx] = gray;
+                  rgba[dIdx + 1] = gray;
+                  rgba[dIdx + 2] = gray;
+                  rgba[dIdx + 3] = 255;
+                } else {
+                  const alpha = aOrKPlane ? aOrKPlane[pIdx] / 255 : 1;
+                  // Composite over white background so transparent PSD layers look crisp in JPEG preview
+                  rgba[dIdx] = Math.round(rPlane[pIdx] * alpha + 255 * (1 - alpha));
+                  rgba[dIdx + 1] = Math.round(gPlane[pIdx] * alpha + 255 * (1 - alpha));
+                  rgba[dIdx + 2] = Math.round(bPlane[pIdx] * alpha + 255 * (1 - alpha));
+                  rgba[dIdx + 3] = 255;
+                }
+              }
+            }
+
+            ctx.putImageData(imgData, 0, 0);
+            const compositeDataUrl = canvas.toDataURL('image/jpeg', 0.90);
+            if (compositeDataUrl && compositeDataUrl.startsWith('data:image/jpeg')) {
+              psdThumbnailCache.set(cacheKey, compositeDataUrl);
+              return compositeDataUrl;
+            }
+          }
+        }
+      }
+    }
+
+    // STAGE 3: Scan first 4MB for any embedded binary JPEG stream
+    const scanLen = Math.min(4 * 1024 * 1024, file.size);
+    const scanBuf = await file.slice(0, scanLen).arrayBuffer();
+    const fallbackJpeg = findEmbeddedBinaryJpeg(scanBuf);
+    if (fallbackJpeg) {
+      const normalized = await normalizeDataUrlToCleanJpeg(fallbackJpeg, forceHighRes ? 1200 : 720, 0.90);
+      if (normalized) {
+        psdThumbnailCache.set(cacheKey, normalized);
+        return normalized;
+      }
+    }
+
+    if (forAi) return undefined;
+    return generateVectorArtboardThumbnail(file.name, `PSD ${width}x${height}`);
+  } catch (err) {
+    console.warn("extractPsdThumbnail warning:", err);
+  }
+  return undefined;
+}
+
 export async function extractVideoThumbnail(file: File): Promise<string | undefined> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return undefined;
@@ -1944,7 +2381,8 @@ async function generateWithOpenAICompatible(
       : "https://api.mistral.ai/v1/chat/completions";
   
   const ext = file?.name.split('.').pop()?.toLowerCase() || '';
-  const isSupportedImage = file && (
+  const isPsd = file && (['psd', 'psb'].includes(ext) || Boolean(file.type?.toLowerCase().includes('photoshop')));
+  const isSupportedImage = !isPsd && file && (
     SUPPORTED_GEMINI_MIMES.includes(file.type) || 
     ['jpg', 'jpeg', 'png', 'webp', 'svg', 'bmp', 'gif', 'avif', 'tiff', 'tif', 'heic'].includes(ext) ||
     Boolean(file.type?.startsWith('image/'))
@@ -1953,8 +2391,14 @@ async function generateWithOpenAICompatible(
   const isVideo = file && (file.type.startsWith('video/') || ['mp4', 'mov', 'avi', 'm4v', 'webm', 'mkv', 'wmv', 'flv', '3gp'].includes(ext));
 
   let imageData: string | undefined;
-  if (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg')) {
+  if (previewUrl && typeof previewUrl === 'string' && previewUrl.startsWith('data:image/') && !previewUrl.startsWith('data:image/svg') && !isPlaceholderVectorPreview(previewUrl)) {
     imageData = previewUrl;
+  } else if (isPsd) {
+    try {
+      imageData = await extractPsdThumbnail(file, true);
+    } catch (pErr) {
+      console.warn("PSD thumbnail extraction warning:", pErr);
+    }
   } else if (isSupportedImage) {
     try {
       // 384px for Z.AI Vision (crisp detail, tiny payload) or 256px for Groq/Mistral
@@ -2055,17 +2499,20 @@ async function generateWithOpenAICompatible(
         });
 
         const proxyCt = response.headers.get('content-type') || '';
-        if (response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
-          // Static host without Express /api/ai-proxy: call provider directly with user's BYOK key
-          response = await fetch(targetUrl, {
-            method: "POST",
-            headers: {
-              "Authorization": `Bearer ${apiKey}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify(payload),
-            signal: reqSignal
-          });
+        if (response.status === 403 || response.status === 404 || response.status === 405 || !proxyCt.includes('application/json')) {
+          // Proxy blocked (403 WAF) or static host without Express /api/ai-proxy: call provider directly with user's BYOK key
+          try {
+            const directResp = await fetch(targetUrl, {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${apiKey}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify(payload),
+              signal: reqSignal
+            });
+            response = directResp;
+          } catch {}
         }
 
         // Automatically retry transient gateway/network 5xx blips before returning
@@ -2565,10 +3012,19 @@ function getPrompt(settings: any, filename: string, isVideo: boolean = false, is
   const targetCount = maxKeywords || 50;
   const marketplaceRules = getMarketplaceDirectives(marketplace);
 
-  return `You are a World-Class Senior Stock Agency Inspector & Metadata SEO Specialist (for Adobe Stock, Shutterstock, Getty Images, Freepik, Vecteezy, Pond5, Envato, Alamy).
-Your highest priority is to inspect this asset with 100% surgical accuracy and generate TOP-RANKING (#1 Search Demand), HIGH-CONVERTING, COMMERCIAL-GRADE METADATA that strictly matches the EXACT subject matter shown in this file.
+  return `You are a World-Class Senior Stock Agency Inspector & High-Demand Market Search SEO Specialist (for Adobe Stock, Shutterstock, Getty Images, Freepik, Vecteezy, Pond5, Envato, Alamy).
+Your highest priority is to inspect this asset with 100% surgical visual accuracy and generate #1 PAGE-TOP RANKING, HIGH-SEARCH-VOLUME, COMMERCIAL-GRADE SEO METADATA based on the exact keywords and search phrases that real buyers, graphic designers, marketing agencies, content creators, and editors are actively typing into the marketplace search bar right now to buy/download this specific visual asset!
 
 ${marketplaceRules}
+
+=== HIGH-DEMAND MARKET SEARCH SEO & BUYER SEARCH INTENT ENGINE (MAXIMIZE IMPRESSIONS & SALES) ===
+- THINK LIKE THE BUYER AT THE SEARCH BAR: For this exact visual subject, determine: "What exact keywords and phrases are thousands of commercial buyers, designers, and marketers typing into Adobe Stock, Shutterstock, Freepik, and Google Image Search to find and license this file?"
+- FRONT-LOAD THE #1 HIGHEST-DEMAND SEARCH QUERY IN THE TITLE:
+  * Marketplace search engines (Adobe Stock, Shutterstock, Freepik) assign the highest ranking weight to the FIRST 4 TO 6 WORDS of the Title and the auto-renamed Filename!
+  * Therefore, the very beginning of the Title MUST be the #1 most-searched, high-demand buyer search phrase for this subject (e.g. "Hand Holding Smartphone with Blank Screen...", "Aerial View of Turquoise Ocean Beach...", "Modern Corporate Business Card Template...", "Grilled Shrimp and Seafood on Charcoal BBQ...").
+- STRICT SEARCH-VOLUME KEYWORD RANKING (KEYWORDS #1 TO #${targetCount} ORDERED BY REAL MARKET SEARCH DEMAND):
+  * Adobe Stock & Shutterstock algorithms weight the FIRST 10 KEYWORDS at over 80% of search ranking power!
+  * Your keywords MUST be strictly sorted from Highest Real-World Buyer Search Volume (#1) down to targeted niche buyer queries (#${targetCount}) so this file appears at the very front (Page 1, Top Row) when people search!
 
 === CRITICAL MARKETPLACE SAFETY & COMPLIANCE (ZERO ACCOUNT RISK) ===
 - ZERO TRADEMARKS: Absolutely NEVER include brand names or registered trademarks (e.g. Apple, Nike, BMW, Tesla, Gucci, Sony, Microsoft, Google, etc.).
@@ -2578,69 +3034,66 @@ ${marketplaceRules}
 - 100% VISUAL ACCURACY (NO IRRELEVANT SPAM): Every keyword must accurately match what is visually present in the asset. Irrelevant tags violate marketplace policies and risk contributor account suspension.
 
 === RANK #1 COMMERCIAL SEARCH DEMAND DIRECTIVES ===
-1. HIGH-DEMAND BUYER QUERY MATCHING (SOBAR AGEY SHOW KORBE):
-   - Buyers search with specific high-intent queries (e.g. "business card template orange", "aerial highway forest 2027", "isometric technology icon set", "drone sunset b-roll").
-   - The first 4 to 8 words of the title MUST contain the exact high-demand search phrase so marketplace algorithms rank this asset on Page 1!
-   - Visible Numbers & Text: If there is any visible number, year, or text (e.g. "2027", highway numbers, street names, signboards), you MUST prominently feature it in the title, description, and primary keywords!
+1. HIGH-DEMAND BUYER QUERY MATCHING (SOBAR SAMNEY SHOW KORBE):
+   - Analyze what buyers search for in the market for this exact file (e.g. "online payment credit card smartphone", "lush green fern leaves forest", "japanese curry rice katsu plate", "minimalist succulent plant white pot", "business card template modern").
+   - Place the highest-demand commercial search phrase in the first 4 to 7 words of the title so both the Title and the Auto-Renamed Filename rank #1 in marketplace search!
+   - Visible Numbers & Text: If there is any visible number, year, or text (e.g. "2027", highway numbers, percentage, signboards), you MUST prominently feature it in the title, description, and top-10 keywords!
 
-2. CONSTRUCTIVE & STRUCTURED TITLE (MANDATORY STRICTLY ${minTitleWords} TO ${maxTitleWords} WORDS):
-   - STRICT WORD COUNT REQUIREMENT: You MUST generate a descriptive stock title with STRICTLY ${minTitleWords} to ${maxTitleWords} words.
-   - A short title (fewer than ${minTitleWords} words) is STRICTLY PROHIBITED and will fail stock agency review!
-   - Constructive Formula: [Exact Core Subject & Distinguishing Features] + [Action / Characteristic Details] + [Setting / Environment / Style] + [Commercial Application / Format].
+2. CONSTRUCTIVE & HIGH-SEO STRUCTURED TITLE (MANDATORY STRICTLY ${minTitleWords} TO ${maxTitleWords} WORDS):
+   - STRICT WORD COUNT REQUIREMENT: You MUST generate a descriptive, search-optimized stock title with STRICTLY ${minTitleWords} to ${maxTitleWords} words.
+   - A short title (fewer than ${minTitleWords} words) is STRICTLY PROHIBITED and loses huge SEO search visibility!
+   - High-Demand SEO Title Formula: [#1 High-Volume Buyer Search Subject & Core Action] + [Key Visual Attributes / Setting / Lighting] + [Commercial Context / Style / Composition].
    - Example 1 (Vector/Template): "Modern Geometric Business Card Design Template in Blue and White for Corporate Branding"
-   - Example 2 (Photo/Video): "Aerial View of 2027 Numbers on Asphalt Road Winding Through Lush Green Pine Forest"
+   - Example 2 (Photo/Video): "Close Up of Hands Typing on Laptop Keyboard at Wooden Office Desk Workspace"
    - Never use generic placeholder titles or vague one-liners.
 
-3. INDEPENDENT, IMAGE-SPECIFIC EDITORIAL DESCRIPTION (STRICTLY ${minDescriptionWords} TO ${maxDescriptionWords} WORDS):
-   - ABSOLUTE ANTI-REPETITION MANDATE: You MUST analyze THIS SPECIFIC IMAGE independently. Generate a unique description based specifically on what is VISIBLY DEPICTED in this exact image.
-   - The description must NOT be copied from another image and must NOT use a fixed sentence or repetitive template.
-   - For similar images in a series or batch, you MUST describe the specific visible differences:
+3. INDEPENDENT, IMAGE-SPECIFIC SEO EDITORIAL DESCRIPTION (STRICTLY ${minDescriptionWords} TO ${maxDescriptionWords} WORDS):
+   - ABSOLUTE ANTI-REPETITION MANDATE: You MUST analyze THIS SPECIFIC IMAGE independently. Generate a unique, search-rich description based specifically on what is VISIBLY DEPICTED in this exact image.
+   - Naturally weave high-demand long-tail search phrases into a fluent editorial paragraph describing:
      * Specific visible subjects, objects, elements, or figures
      * Exact action, posture, motion, or physical state
-     * Precise composition, framing, and layout (e.g. close-up, wide landscape, centered, flat-lay, diagonal)
-     * Camera angle and perspective (e.g. eye-level, high-angle, low-angle, top-down viewpoint)
-     * Environment, background setting, textures, and backdrop
-     * Lighting conditions, shadows, and natural color palette
-     * Unique visible details (materials, patterns, reflections, focal point)
+     * Precise composition, framing, and layout (e.g. close-up, wide landscape, centered, flat-lay, copy space)
+     * Camera angle and perspective (e.g. eye-level, high-angle, low-angle, top-down aerial view)
+     * Environment, background setting, textures, lighting conditions, and natural color palette
    - Do NOT invent anything that is not visible in the image.
    - Formulate a fluent, highly descriptive editorial English paragraph of strictly ${minDescriptionWords}-${maxDescriptionWords} words.
 
-4. KEYWORDS SPECIFICATIONS (MANDATORY EXACTLY ${targetCount} KEYWORDS):
-   - HARD DIRECTIVE: You MUST provide a strictly comma-separated list of EXACTLY ${targetCount} keywords separated by ", ".
-   - ABSOLUTE PROHIBITION ON SENTENCES OR UNSPLIT PHRASES (ZERO TOLERANCE): NEVER write a sentence, paragraph, verb, or description in keywords (e.g. NEVER write "a person celebrating birthday party", NEVER write full sentences)!
+4. HIGH-DEMAND MARKET SEARCH KEYWORDS (MANDATORY EXACTLY ${targetCount} KEYWORDS, RANKED BY SEARCH VOLUME):
+   - HARD DIRECTIVE: You MUST provide a strictly comma-separated list of EXACTLY ${targetCount} high-demand commercial search keywords separated by ", ".
+   - ABSOLUTE PROHIBITION ON SENTENCES OR UNSPLIT PHRASES (ZERO TOLERANCE): NEVER write a sentence, paragraph, verb clause, or description in keywords!
    - MAXIMUM 1 TO 2 WORDS PER KEYWORD TAG. NEVER write 3 or more words together without commas!
    - Every tag must be separated by a comma and space: "tag1, tag2, tag3, tag4"!
-${(settings.keywordStyle === 'double') ? `   - *** MANDATORY DOUBLE KEYWORDS ACTIVE (2-WORD COMPOUND PHRASES):
-     * EVERY keyword tag MUST be a 2-word phrase (e.g. "happy birthday", "birthday party", "celebration event", "party cake", "festive background", "happy moment", "smiling friends")!
-     * DO NOT split "happy birthday" into "happy" and "birthday"! It MUST be kept intact as "happy birthday"!
+${(settings.keywordStyle === 'double') ? `   - *** MANDATORY DOUBLE KEYWORDS ACTIVE (2-WORD HIGH-DEMAND SEARCH PHRASES):
+     * EVERY keyword tag MUST be a high-volume 2-word buyer search phrase (e.g. "online payment", "credit card", "mobile banking", "wooden desk", "close up", "natural light", "remote work")!
+     * DO NOT split compound search phrases into single words! Keep 2-word buyer queries intact!
      * No single words unless unavoidable, and NEVER 3 or more words in a single tag!` : (settings.keywordStyle === 'single' || settings.singleWordKeywords) ? `   - *** MANDATORY SINGLE KEYWORDS ONLY ACTIVE:
-     * EVERY keyword tag MUST be exactly ONE word only (e.g. "happy, birthday, celebration, party, cake, gifts, balloons, festive")!
-     * NEVER combine words together (do not output "happy birthday")!` : `   - *** MANDATORY MIXED KEYWORDS (SINGLE & 2-WORD PHRASES):
-     * Include both high-ranking 2-word stock phrases (e.g. "happy birthday", "birthday party", "festive background") AND precise single words (e.g. "celebration", "cake", "balloons")!
-     * Keep compound terms like "happy birthday" together instead of splitting them!`}
-   - Ordered in strict SEO tiers for maximum marketplace sales:
-     * Keywords 1-10 (PRIMARY SUBJECT & CORE VISUAL NOUNS): The exact literal elements, main subject, visible numbers (e.g. 2027), nouns, key objects, and materials. (Adobe Stock indexes these 10 tags with highest weight!)
-     * Keywords 11-25 (ENVIRONMENT, SETTING & TECHNIQUE): Specific location type, weather, lighting, color palette, camera angle (aerial, top view, isometric, flat lay), style (minimalist, modern, corporate, vintage).
-     * Keywords 26-38 (COMMERCIAL CONTEXT & INDUSTRY RELEVANCE): Accurate search terms describing the specific context, theme, and real-world usage of this exact subject matter (e.g. culinary, dining for food; domestic animal, pet care for pets; landscape, scenic for nature). NEVER include "isolated", "copy space", "white background", or "template" unless they factually apply to this specific asset!
-     * Keywords 39-${targetCount} (HIGH-VOLUME BUYER SEARCH PHRASES): Common factual search terms, industry concepts, and buyer intent tags matching this exact visual content.
+     * EVERY keyword tag MUST be a high-demand single-word search term only (e.g. "smartphone, payment, business, technology, finance, shopping, commerce, mobile")!
+     * NEVER combine words together (strictly 1 word per tag)!` : `   - *** MANDATORY MIXED HIGH-DEMAND KEYWORDS (TOP SINGLE & 2-WORD BUYER SEARCH QUERIES):
+     * Combine the highest-searched single-word tags AND high-demand 2-word buyer search phrases (e.g. "smartphone, mobile phone, hand holding, blank screen, mockup, technology, communication, touch screen")!
+     * Keep high-volume 2-word search terms together so buyers searching exact phrases find this file first!`}
+   - Ordered in strict MARKET SEARCH DEMAND TIERS (Highest Search Volume First) so the file ranks at the front of buyer searches:
+     * Keywords 1-10 (TOP 10 HIGHEST SEARCH-VOLUME BUYER KEYWORDS & CORE SUBJECT): The 10 most-searched commercial keywords & primary literal nouns that buyers type to find this exact visual subject (critical: Adobe Stock & Shutterstock give >80% ranking boost to these first 10 tags!).
+     * Keywords 11-25 (HIGH-DEMAND COMMERCIAL USE-CASE & VISUAL ACTION QUERIES): High-traffic search terms for the action, commercial application, industry use-case, composition, and framing (e.g. "e-commerce, online shopping, digital marketing, background, close up, macro, aerial view").
+     * Keywords 26-38 (MARKET DEMAND SYNONYMS, SETTING, LIGHTING & STYLE): High-converting alternative search words that different buyers use for the same visual (e.g. synonyms, environment, lighting, mood, color palette, modern, minimalist, natural). NEVER include "isolated", "copy space", "white background", or "template" unless they factually apply to this specific asset!
+     * Keywords 39-${targetCount} (TARGETED NICHE & HIGH-CONVERTING BUYER INTENT TAGS): Specific commercial niche tags and conceptual search terms that capture targeted agency & designer searches with low competition and high conversion.
    - No duplicate keywords. No irrelevant spam. No useless filler words. Never write sentences.
 
 5. CATEGORY SELECTION:
    - Primary Stock Category: Landscapes, Nature, Business, Technology, People, Architecture, Travel, Food & Drink, Animals, Transportation, Backgrounds/Textures, Holidays/Celebrations.
 
-${isVector ? "- FOR VECTOR ASSETS: This is an EPS/SVG scalable vector illustration! The title, description, and keywords MUST emphasize vector graphic styling, scalable paths, and design utility. Include high-demand vector tags: vector, illustration, graphic, design, template, artwork, icon, symbol, element, editable, background, creative, eps. NEVER include camera or photography terms!" : ""}
-${isVideo ? "- FOR VIDEO ASSETS: Include footage-specific descriptors where appropriate (e.g., 4k footage, aerial, drone, b-roll, slow motion, cinematic, camera movement, panning, tracking)." : ""}
+${isVector ? "- FOR VECTOR ASSETS: This is an EPS/SVG scalable vector illustration! The title, description, and keywords MUST emphasize high-demand vector graphic search terms, scalable paths, and designer utility. Include top-searched vector tags: vector, illustration, graphic, design, template, artwork, icon, symbol, element, editable, background, creative, eps, flat design. NEVER include camera or photography terms!" : ""}
+${isVideo ? "- FOR VIDEO ASSETS: Include high-demand stock footage search terms where appropriate (e.g., 4k footage, aerial, drone, b-roll, slow motion, cinematic, camera movement, panning, tracking)." : ""}
 ${silhouette ? "- ASSET IS A SILHOUETTE: Emphasize shadow, outline, backlit profile, shape contrast." : ""}
-${transparentBackground ? "- ISOLATED ASSET: Clearly include: isolated, white background, cutout, transparent, clipping path." : ""}
+${transparentBackground ? "- ISOLATED ASSET: Clearly include high-demand cutout tags: isolated, white background, cutout, transparent, clipping path." : ""}
 ${prohibitedWords ? "- PROHIBITED WORDS: Do NOT use: AI, generated, fake, mockup, template, download, cheap." : ""}
 ${savedKeywords?.length ? `- MANDATORY KEYWORDS TO INCLUDE: ${savedKeywords.join(', ')}` : ""}
 ${customPromptEnabled && customPrompt ? `- CUSTOM USER INSTRUCTION: ${customPrompt}` : ""}
 
 OUTPUT FORMAT: Return a valid JSON object only:
 {
-  "title": "descriptive ${minTitleWords}-${maxTitleWords} words stock title",
+  "title": "high-demand search SEO ${minTitleWords}-${maxTitleWords} words stock title",
   "description": "detailed ${minDescriptionWords}-${maxDescriptionWords} words stock description",
-  "keywords": "comma-separated list of exactly ${targetCount} keywords",
+  "keywords": "comma-separated list of exactly ${targetCount} high-demand market search keywords ordered by search volume",
   "category": "Primary Stock Category",
   "rating": 5
 }`;

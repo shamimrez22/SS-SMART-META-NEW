@@ -28,8 +28,10 @@ import {
   RefreshCw,
   Sliders,
   Share2,
-  Radio
+  Radio,
+  Download
 } from 'lucide-react';
+import { downloadWindowsExeBuilderZip } from '../services/windowsExeBuilder';
 import {
   LicenseDuration,
   LicenseKeyRecord,
@@ -243,14 +245,36 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
-            title="Close Admin Panel"
-          >
-            <X size={18} />
-          </button>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await downloadWindowsExeBuilderZip();
+                  showNotification(
+                    '🎉 Windows PC .EXE Builder (.ZIP) ডাউনলোড হয়েছে! Extract করে BUILD_WINDOWS_EXE_INSTALLER.bat রান করলেই সরাসরি SS_Smart_Meta_Setup_Installer.exe তৈরি হবে।',
+                    'success'
+                  );
+                } catch {
+                  showNotification('ZIP তৈরি করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।', 'error');
+                }
+              }}
+              title="Extract করে BUILD_WINDOWS_EXE_INSTALLER.bat চালালেই সরাসরি Windows Installer .EXE তৈরি হবে (Cloud Auto-Update সহ)"
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-600/95 hover:bg-emerald-500 text-white border border-emerald-300/60 font-black text-xs uppercase tracking-wider flex items-center gap-1.5 shadow-[0_0_14px_rgba(16,185,129,0.45)] cursor-pointer active:scale-95 transition-all"
+            >
+              <Monitor size={14} />
+              <span>PC .EXE (.ZIP)</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 rounded-lg transition-colors cursor-pointer"
+              title="Close Admin Panel"
+            >
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
         {/* Navigation Tabs Bar */}
@@ -318,6 +342,55 @@ export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
           {/* TAB 1: ADMIN MODE TICKBOX & STATUS */}
           {activeTab === 'admin-mode' && (
             <div className="space-y-5 animate-in fade-in duration-150">
+              {/* WINDOWS PC .EXE INSTALLER SYSTEM (Moved exclusively inside Admin Panel with Auto-Update Cloud Sync) */}
+              <div className="p-4 rounded-xl bg-gradient-to-br from-[#072227] via-[#091e2e] to-[#081726] border-2 border-emerald-500/55 shadow-[0_0_24px_rgba(16,185,129,0.2)] space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-emerald-500/20 border border-emerald-400/50 flex items-center justify-center text-emerald-300 shrink-0 mt-0.5">
+                      <Monitor size={20} />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs sm:text-sm font-black text-white uppercase tracking-wider">
+                          WINDOWS PC .EXE INSTALLER SYSTEM (পিসি .EXE অ্যাপ বিল্ডার ও অটো-আপডেট)
+                        </span>
+                        <span className="text-[10px] text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded border border-emerald-400/30 font-mono font-bold">
+                          .BAT → .EXE SETUP + AUTO-UPDATE
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                        ZIP ডাউনলোড করে Extract করার পর <code className="text-emerald-300 font-mono font-bold">BUILD_WINDOWS_EXE_INSTALLER.bat</code> রান করলেই সরাসরি <code className="text-cyan-300 font-mono font-bold">SS_Smart_Meta_Setup_Installer.exe</code> তৈরি হবে—যা দিয়ে যেকোনো Windows PC-তে ইনস্টল করতে পারবেন। ওয়েব অ্যাপে কোনো কিছু আপডেট করলে পিসির ইনস্টল করা <code className="text-amber-300 font-mono font-bold">.EXE</code> অ্যাপেও সাথে সাথে <strong>স্বয়ংক্রিয়ভাবে অটো-আপডেট (Live Cloud Auto-Update)</strong> হয়ে যাবে!
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await downloadWindowsExeBuilderZip();
+                        showNotification(
+                          '🎉 Windows PC .EXE Builder (.ZIP) ডাউনলোড হয়েছে! Extract করে BUILD_WINDOWS_EXE_INSTALLER.bat রান করলেই সরাসরি Setup .EXE তৈরি হবে।',
+                          'success'
+                        );
+                      } catch {
+                        showNotification('ZIP তৈরি করতে সমস্যা হয়েছে, আবার চেষ্টা করুন।', 'error');
+                      }
+                    }}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 hover:from-emerald-400 hover:to-cyan-400 text-slate-950 font-black text-xs uppercase tracking-wider shadow-[0_0_16px_rgba(16,185,129,0.45)] cursor-pointer active:scale-95 transition-all shrink-0"
+                  >
+                    <Download size={14} strokeWidth={2.5} />
+                    <span>DOWNLOAD PC .EXE BUILDER (.ZIP)</span>
+                  </button>
+                </div>
+                <div className="pt-2.5 border-t border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] text-emerald-200/95 font-medium">
+                  <span>১. Extract ZIP ফোল্ডার (ভিতরে ৩টি ফাইল + Installer Core থাকবে)</span>
+                  <span>→</span>
+                  <span>২. ডাবল-ক্লিক <strong className="text-white font-mono">BUILD_WINDOWS_EXE_INSTALLER.bat</strong></span>
+                  <span>→</span>
+                  <span>৩. তৈরি হওয়া <strong className="text-cyan-300 font-mono">SS_Smart_Meta_Setup_Installer.exe</strong> দিয়ে যেকোনো পিসিতে ইনস্টল করুন (Auto-Update সক্রিয়)</span>
+                </div>
+              </div>
+
               {/* Big Admin Mode Card with interactive tickbox & 1-Click Lifetime Activator */}
               <div className="p-5 rounded-none bg-[#0b1828] border-2 border-amber-500/40 space-y-4 shadow-lg">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">

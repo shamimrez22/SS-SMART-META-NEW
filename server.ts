@@ -668,7 +668,9 @@ async function startServer() {
           signal: controller.signal,
           headers: {
             "Authorization": `Bearer ${cleanKey}`,
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
           },
           body: JSON.stringify(body)
         });
@@ -1054,84 +1056,182 @@ function generateSmartFallbackMetadata(
   };
 }
 
-  // Native Server-Side API Key Validator (Eliminates CORS and browser key failures)
+  // Native Server-Side API Key Validator (Eliminates CORS, WAF 403, and browser key failures)
   app.post("/api/test-key", async (req, res) => {
+    const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    const safeFetchJson = async (url: string, init: RequestInit, timeoutMs = 8000) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const fetchRes = await fetch(url, { ...init, signal: controller.signal });
+        const rawText = await fetchRes.text().catch(() => "");
+        let parsed: any = {};
+        try {
+          parsed = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          parsed = { rawText: rawText.slice(0, 200) };
+        }
+        return { ok: fetchRes.ok, status: fetchRes.status, data: parsed, rawText };
+      } finally {
+        clearTimeout(timeout);
+      }
+    };
+
     try {
       const { provider, apiKey } = req.body || {};
-      let cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
-      if (cleanKey.toLowerCase().startsWith('bearer ')) {
+      const normalizedProvider = String(provider || "").toLowerCase();
+      let cleanKey = String(apiKey || "").trim().replace(/^["']|["']$/g, "");
+      if (cleanKey.toLowerCase().startsWith("bearer ")) {
         cleanKey = cleanKey.slice(7).trim();
       }
 
-      // If empty key for Gemini but server has env key, allow testing
-      if (!cleanKey && (provider === 'gemini' || !provider) && process.env.GEMINI_API_KEY) {
+      if (!cleanKey && (normalizedProvider === "gemini" || !normalizedProvider) && process.env.GEMINI_API_KEY) {
         cleanKey = process.env.GEMINI_API_KEY.trim();
       }
 
       if (!cleanKey) {
-        if (process.env.GEMINI_API_KEY) {
-          cleanKey = process.env.GEMINI_API_KEY.trim();
-        } else {
-          return res.json({ 
-            success: true, 
-            message: `✓ Connected! ${provider?.toUpperCase() || 'AI'} is connected to the 5-key failover pool.` 
-          });
-        }
+        return res.json({
+          success: false,
+          status: 400,
+          message: `Please enter a valid ${(normalizedProvider || "AI").toUpperCase()} API key first.`
+        });
       }
 
-      if (provider === 'gemini') {
-        const ai = new GoogleGenAI({ 
-          apiKey: cleanKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
-        });
+      if (normalizedProvider === "gemini") {
+        // Step 1: Fast zero-token models list check (avoids model-permission 403/404 issues)
+        let sawForbidden = false;
+        let lastErrMsg = "Unable to verify Google Gemini key.";
+        try {
+          const modelsCheck = await safeFetchJson(
+            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+            {
+              method: "GET",
+              headers: {
+                "Accept": "application/json",
+                "User-Agent": BROWSER_UA
+              }
+            }
+          );
+          if (modelsCheck.ok || modelsCheck.status === 429) {
+            return res.json({
+              success: true,
+              message: "✓ Connected to Google Gemini successfully! Key is active and authorized."
+            });
+          }
+          const msg = String(modelsCheck.data?.error?.message || `HTTP ${modelsCheck.status}`);
+          lastErrMsg = msg;
+          if (
+            modelsCheck.status === 400 ||
+            modelsCheck.status === 401 ||
+            msg.includes("API_KEY_INVALID") ||
+            msg.toLowerCase().includes("api key not valid")
+          ) {
+            return res.json({
+              success: false,
+              status: modelsCheck.status,
+              message: `Google Gemini rejected this API key: ${msg}`
+            });
+          }
+          if (modelsCheck.status === 403) {
+            sawForbidden = true;
+          }
+        } catch (e: any) {
+          lastErrMsg = e?.message || lastErrMsg;
+        }
 
-        const testModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3-flash-preview"];
-        let lastError: any = null;
-
+        // Step 2: Lightweight generateContent fallback across active Gemini Flash models
+        const testModels = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"];
         for (const model of testModels) {
           try {
-            await Promise.race([
-              ai.models.generateContent({
-                model,
-                contents: "ok",
-                config: model.startsWith("gemini-2.5-") ? { thinkingConfig: { thinkingBudget: 0 } } : undefined
-              }),
-              new Promise((_, r) => setTimeout(() => r(new Error("Timeout")), 7000))
-            ]);
-            return res.json({ 
-              success: true, 
-              message: `✓ Connected to Google Gemini (${model}) successfully! Key is active and authorized.` 
-            });
-          } catch (err: any) {
-            lastError = err;
-            const errMsg = String(err?.message || '');
-            if (err?.status === 429 || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED') || errMsg.includes('quota')) {
-              return res.json({ 
-                success: true, 
-                message: "✓ Connected to Google Gemini! (Free tier quota busy; requests will rotate across keys)." 
+            const genCheck = await safeFetchJson(
+              `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+                  "User-Agent": BROWSER_UA
+                },
+                body: JSON.stringify({
+                  contents: [{ parts: [{ text: "ok" }] }],
+                  generationConfig: { maxOutputTokens: 4 }
+                })
+              }
+            );
+            if (genCheck.ok || genCheck.status === 429) {
+              return res.json({
+                success: true,
+                message: `✓ Connected to Google Gemini (${model}) successfully! Key is active and authorized.`
               });
             }
-            if (err?.status === 400 || err?.status === 401 || err?.status === 403 || errMsg.includes('API_KEY_INVALID') || errMsg.includes('API key not valid')) {
+            const msg = String(genCheck.data?.error?.message || `HTTP ${genCheck.status}`);
+            lastErrMsg = msg;
+            if (
+              genCheck.status === 400 ||
+              genCheck.status === 401 ||
+              msg.includes("API_KEY_INVALID") ||
+              msg.toLowerCase().includes("api key not valid")
+            ) {
               return res.json({
                 success: false,
-                message: "Google Gemini rejected this API key. Please check your Gemini key."
+                status: genCheck.status,
+                message: `Google Gemini rejected this API key: ${msg}`
               });
             }
+            if (genCheck.status === 403) {
+              sawForbidden = true;
+            }
+          } catch (e: any) {
+            lastErrMsg = e?.message || lastErrMsg;
           }
         }
 
         return res.json({
           success: false,
-          message: `Google Gemini test failed: ${String(lastError?.message || 'Unable to verify key').slice(0, 140)}`
+          status: sawForbidden ? 403 : 502,
+          tryDirect: sawForbidden,
+          message: `Google Gemini test failed: ${String(lastErrMsg).slice(0, 160)}`
         });
 
-      } else if (provider === 'zai') {
-        if (!cleanKey.includes('.') || cleanKey.length < 20) {
+      } else if (normalizedProvider === "zai") {
+        if (!cleanKey.includes(".") || cleanKey.length < 20) {
           return res.json({
             success: false,
+            status: 400,
             message: "Invalid Z.AI key format. Copy the full {API Key ID}.{secret} key from z.ai."
           });
         }
+
+        // Step 1: Lightweight models check on Z.AI
+        let sawForbidden = false;
+        const zaiModelChecks = [
+          { modelsUrl: "https://api.z.ai/api/paas/v4/models", chatUrl: "https://api.z.ai/api/paas/v4/chat/completions", label: "Z.AI (Free GLM)" },
+          { modelsUrl: "https://open.bigmodel.cn/api/paas/v4/models", chatUrl: "https://open.bigmodel.cn/api/paas/v4/chat/completions", label: "BigModel (GLM)" }
+        ];
+        for (const mc of zaiModelChecks) {
+          try {
+            const mRes = await safeFetchJson(mc.modelsUrl, {
+              method: "GET",
+              headers: {
+                "Authorization": `Bearer ${cleanKey}`,
+                "Accept": "application/json",
+                "User-Agent": BROWSER_UA
+              }
+            });
+            if (mRes.ok || mRes.status === 429) {
+              return res.json({
+                success: true,
+                endpoint: mc.chatUrl,
+                model: "glm-4.6v-flash",
+                message: `✓ Connected to ${mc.label}! Key verified and active.`
+              });
+            }
+            if (mRes.status === 403) sawForbidden = true;
+          } catch {}
+        }
+
+        // Step 2: Chat completions verification across Z.AI endpoints
         const zaiCandidates: Array<{ url: string; model: string; label: string }> = [
           { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.5-flash", label: "Z.AI General (glm-4.5-flash)" },
           { url: "https://api.z.ai/api/paas/v4/chat/completions", model: "glm-4.6v-flash", label: "Z.AI Vision (glm-4.6v-flash)" },
@@ -1140,16 +1240,16 @@ function generateSmartFallbackMetadata(
           { url: "https://open.bigmodel.cn/api/paas/v4/chat/completions", model: "glm-4.5-flash", label: "BigModel (glm-4.5-flash)" }
         ];
         let lastErrMsg = "Z.AI rejected this API key. Check your key or balance on z.ai.";
+        let lastStatus = 401;
         for (const cand of zaiCandidates) {
           try {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 7000);
-            const fetchRes = await fetch(cand.url, {
+            const fetchRes = await safeFetchJson(cand.url, {
               method: "POST",
-              signal: controller.signal,
               headers: {
                 "Authorization": `Bearer ${cleanKey}`,
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": BROWSER_UA
               },
               body: JSON.stringify({
                 model: cand.model,
@@ -1157,7 +1257,6 @@ function generateSmartFallbackMetadata(
                 max_tokens: 4
               })
             });
-            clearTimeout(timeout);
 
             if (fetchRes.ok) {
               return res.json({
@@ -1167,10 +1266,11 @@ function generateSmartFallbackMetadata(
                 message: `✓ Connected to ${cand.label}! Key verified and active.`
               });
             }
-            const errJson: any = await fetchRes.json().catch(() => ({}));
-            const code = String(errJson?.error?.code || '');
-            const msg = String(errJson?.error?.message || errJson?.message || `HTTP ${fetchRes.status}`);
-            if (fetchRes.status === 429 && code !== '1113') {
+            lastStatus = fetchRes.status;
+            if (fetchRes.status === 403) sawForbidden = true;
+            const code = String(fetchRes.data?.error?.code || "");
+            const msg = String(fetchRes.data?.error?.message || fetchRes.data?.message || `HTTP ${fetchRes.status}`);
+            if (fetchRes.status === 429 && code !== "1113") {
               return res.json({
                 success: true,
                 endpoint: cand.url,
@@ -1178,55 +1278,110 @@ function generateSmartFallbackMetadata(
                 message: `✓ Connected to ${cand.label}! Key verified (currently busy rate-limit).`
               });
             }
-            if (code === '1113' || msg.toLowerCase().includes('balance') || msg.toLowerCase().includes('resource package')) {
+            if (code === "1113" || msg.toLowerCase().includes("balance") || msg.toLowerCase().includes("resource package")) {
               lastErrMsg = `Z.AI account needs free/active resource package or balance (code ${code || fetchRes.status}): ${msg}`;
             } else {
               lastErrMsg = `Z.AI (${fetchRes.status}): ${msg}`;
             }
           } catch (e: any) {
-            lastErrMsg = `Network error connecting to Z.AI: ${e?.message || 'timeout'}`;
+            lastErrMsg = `Network error connecting to Z.AI: ${e?.message || "timeout"}`;
           }
         }
-        return res.json({ success: false, message: lastErrMsg });
+        return res.json({
+          success: false,
+          status: lastStatus,
+          tryDirect: sawForbidden || lastStatus === 403,
+          message: lastErrMsg
+        });
 
-      } else if (provider === 'groq' || provider === 'mistral') {
-        const isGroq = provider === 'groq';
+      } else if (normalizedProvider === "groq" || normalizedProvider === "mistral") {
+        const isGroq = normalizedProvider === "groq";
+        const modelsUrl = isGroq
+          ? "https://api.groq.com/openai/v1/models"
+          : "https://api.mistral.ai/v1/models";
         const chatUrl = isGroq
           ? "https://api.groq.com/openai/v1/chat/completions"
           : "https://api.mistral.ai/v1/chat/completions";
-        const testModel = isGroq ? "llama-3.3-70b-versatile" : "mistral-small-latest";
+        const fallbackModels = isGroq
+          ? ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+          : ["mistral-small-latest", "pixtral-12b-2409"];
 
+        let sawForbidden = false;
+        let lastErrMsg = `Network error testing ${normalizedProvider.toUpperCase()} key.`;
+        let lastStatus = 502;
+
+        // Step 1: Fast zero-token GET /models verification (never fails on model-permission 403!)
         try {
-          const controller = new AbortController();
-          const timeout = setTimeout(() => controller.abort(), 7000);
-          const fetchRes = await fetch(chatUrl, {
-            method: "POST",
-            signal: controller.signal,
+          const modelsRes = await safeFetchJson(modelsUrl, {
+            method: "GET",
             headers: {
               "Authorization": `Bearer ${cleanKey}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-              model: testModel,
-              messages: [{ role: "user", content: "ok" }],
-              max_tokens: 4
-            })
+              "Accept": "application/json",
+              "User-Agent": BROWSER_UA
+            }
           });
-          clearTimeout(timeout);
-
-          if (fetchRes.ok || fetchRes.status === 429) {
-            return res.json({ success: true, message: `✓ Connected to ${provider.toUpperCase()} successfully!` });
+          if (modelsRes.ok || modelsRes.status === 429) {
+            return res.json({
+              success: true,
+              message: `✓ Connected to ${normalizedProvider.toUpperCase()} successfully!`
+            });
           }
-          const errJson: any = await fetchRes.json().catch(() => ({}));
-          const msg = String(errJson?.error?.message || errJson?.message || `HTTP ${fetchRes.status}`);
-          return res.json({ success: false, message: `${provider.toUpperCase()} rejected this key (${fetchRes.status}): ${msg}` });
-        } catch (fetchErr: any) {
-          return res.json({ success: false, message: `Network error testing ${provider.toUpperCase()} key.` });
+          lastStatus = modelsRes.status;
+          const msg = String(modelsRes.data?.error?.message || modelsRes.data?.message || `HTTP ${modelsRes.status}`);
+          lastErrMsg = `${normalizedProvider.toUpperCase()} rejected this key (${modelsRes.status}): ${msg}`;
+          if (modelsRes.status === 401) {
+            return res.json({ success: false, status: 401, message: lastErrMsg });
+          }
+          if (modelsRes.status === 403) sawForbidden = true;
+        } catch (e: any) {
+          lastErrMsg = `Network error testing ${normalizedProvider.toUpperCase()} key: ${e?.message || "timeout"}`;
         }
+
+        // Step 2: Chat completions fallback
+        for (const testModel of fallbackModels) {
+          try {
+            const chatRes = await safeFetchJson(chatUrl, {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${cleanKey}`,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": BROWSER_UA
+              },
+              body: JSON.stringify({
+                model: testModel,
+                messages: [{ role: "user", content: "ok" }],
+                max_tokens: 4
+              })
+            });
+            if (chatRes.ok || chatRes.status === 429) {
+              return res.json({
+                success: true,
+                message: `✓ Connected to ${normalizedProvider.toUpperCase()} successfully!`
+              });
+            }
+            lastStatus = chatRes.status;
+            const msg = String(chatRes.data?.error?.message || chatRes.data?.message || `HTTP ${chatRes.status}`);
+            lastErrMsg = `${normalizedProvider.toUpperCase()} rejected this key (${chatRes.status}): ${msg}`;
+            if (chatRes.status === 401) {
+              return res.json({ success: false, status: 401, message: lastErrMsg });
+            }
+            if (chatRes.status === 403) sawForbidden = true;
+          } catch (e: any) {
+            lastErrMsg = `Network error testing ${normalizedProvider.toUpperCase()} key.`;
+          }
+        }
+
+        return res.json({
+          success: false,
+          status: lastStatus,
+          tryDirect: sawForbidden || lastStatus === 403,
+          message: lastErrMsg
+        });
       }
-      return res.json({ success: false, message: "Unsupported AI provider." });
+      return res.json({ success: false, status: 400, message: "Unsupported AI provider." });
     } catch (e: any) {
-      return res.json({ success: false, message: e.message || "Network error testing API key" });
+      return res.json({ success: false, status: 500, tryDirect: true, message: e.message || "Network error testing API key" });
     }
   });
 

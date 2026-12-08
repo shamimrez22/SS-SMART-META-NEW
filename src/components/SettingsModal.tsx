@@ -31,6 +31,18 @@ interface SettingsModalProps {
   onClose: () => void;
   settings: GeneratorSettings;
   setSettings: React.Dispatch<React.SetStateAction<GeneratorSettings>>;
+  genOptions?: {
+    description: boolean;
+    filenameHint: boolean;
+    autoEmbed: boolean;
+    autoRetry: boolean;
+    pngIsolated: boolean;
+    refinePngBg: boolean;
+    autoSave: boolean;
+    autoExport: boolean;
+    aiEnhance: boolean;
+  };
+  setGenOptions?: React.Dispatch<React.SetStateAction<any>>;
   setIsManageKeysOpen: (open: boolean) => void;
   showNotification: (msg: string, type: 'info' | 'error' | 'success') => void;
   renameAllByTitle: () => void;
@@ -44,6 +56,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   settings,
   setSettings,
+  genOptions,
+  setGenOptions,
   setIsManageKeysOpen,
   showNotification,
   renameAllByTitle,
@@ -162,57 +176,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-background/95 backdrop-blur-md animate-in fade-in duration-200">
-      <div className="w-full h-full flex flex-col bg-background overflow-hidden">
-        {/* Top Header */}
-        <div className="px-6 py-4 border-b border-border flex items-center justify-between bg-muted shrink-0 shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-none bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
-              <Settings size={20} />
+    <div className="fixed inset-0 z-50 flex flex-col bg-[#06111f] text-slate-100 animate-in fade-in duration-150">
+      <div className="w-screen h-screen flex flex-col bg-[#06111f] overflow-hidden">
+        {/* Top Full-Display Studio Header Bar */}
+        <div className="px-6 py-3.5 border-b border-cyan-500/30 flex items-center justify-between bg-gradient-to-r from-[#071629] via-[#0a1e38] to-[#071629] shrink-0 shadow-[0_4px_20px_rgba(0,0,0,0.45)]">
+          <div className="flex items-center gap-3.5">
+            <div className="w-10 h-10 rounded-lg bg-cyan-500/15 border border-cyan-400/40 flex items-center justify-center text-cyan-300 shadow-[0_0_12px_rgba(34,211,238,0.25)]">
+              <Settings size={21} />
             </div>
             <div>
-              <h3 className="font-extrabold text-base uppercase tracking-wider text-foreground">
-                Application Settings
+              <h3 className="font-black text-base uppercase tracking-wider text-white flex items-center gap-2">
+                <span>Full-Display Studio Settings & Control Center</span>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
+                  FULL DISPLAY MODE
+                </span>
               </h3>
-              <p className="text-xs text-muted-foreground font-medium">
-                Keyword, title & description limits • Modular dropdown configurations
+              <p className="text-xs text-slate-300 font-medium">
+                Batch Concurrency (1x–10x) • Generation Options (Auto Retry, PNG Isolated, Refine PNG BG) • Word Limits • Multi-Provider API Vault
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleSaveAllSettings}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-none bg-[#359FA0] hover:bg-[#288e8d] text-black font-black text-xs uppercase tracking-wider shadow-sm transition-all cursor-pointer active:scale-95"
-            >
-              <Check size={14} />
-              <span>Save Settings (সেভ করুন)</span>
-            </button>
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={() => setIsManageKeysOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-none bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all cursor-pointer active:scale-95"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-black text-xs uppercase tracking-wider shadow-sm transition-all cursor-pointer active:scale-95 border border-blue-400/40"
             >
-              <Key size={13} />
+              <Key size={14} />
               <span>Manage Keys</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveAllSettings}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#359FA0] hover:bg-[#2db5b6] text-black font-black text-xs uppercase tracking-wider shadow-sm transition-all cursor-pointer active:scale-95"
+            >
+              <Check size={15} />
+              <span>Save Settings (সেভ করুন)</span>
             </button>
             <button 
               onClick={handleSaveAllSettings} 
-              className="p-2 hover:bg-destructive hover:text-destructive-foreground rounded-none text-muted-foreground transition-all flex items-center gap-1 text-xs font-bold uppercase tracking-wider cursor-pointer"
+              className="px-3 py-2 bg-rose-600/20 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-500/40 rounded-lg transition-all flex items-center gap-1 text-xs font-bold uppercase tracking-wider cursor-pointer"
               title="Save and close settings"
             >
-              <X size={18} />
+              <X size={16} />
               <span className="hidden sm:inline">Close</span>
             </button>
           </div>
         </div>
 
-        {/* Content Body */}
-        <div className="flex-1 p-5 md:p-8 space-y-6 overflow-y-auto custom-scrollbar bg-background">
-          <div className="max-w-5xl mx-auto space-y-6">
+        {/* Full-Display Edge-to-Edge Content Body */}
+        <div className="flex-1 px-6 py-5 space-y-5 overflow-y-auto custom-scrollbar bg-[#06111f] w-full">
+          <div className="w-full max-w-none space-y-5">
 
+            {/* TOP ROW: Full-Width API Key Vault & Live API Key Tester */}
+            <div className="w-full">
             {/* Quick Vault Access Strip & Live API Key Tester */}
-            <div className="p-3.5 rounded-xl bg-[#091527] border border-blue-500/30 space-y-3">
+            <div className="p-4 rounded-xl bg-[#09172b] border border-blue-500/40 shadow-md space-y-3 flex flex-col justify-between">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded-lg bg-blue-500/20 border border-blue-400/40 flex items-center justify-center text-blue-300">
@@ -299,6 +318,146 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+            </div>
+
+            {/* DEDICATED GENERATION OPTIONS & BATCH ENGINE (Moved from Home Top Bar as Requested) */}
+            <div className="p-4 rounded-xl bg-gradient-to-r from-[#11152c] via-[#131b36] to-[#0e1b2e] border-2 border-purple-500/50 shadow-lg space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-purple-500/25 pb-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 rounded-lg bg-purple-500/20 border border-purple-400/50 flex items-center justify-center text-purple-300">
+                    <SlidersHorizontal size={16} />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h4 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider">
+                        Generation Options & Parallel Batch Control (জেনারেশন অপশন ও ব্যাচ স্পিড)
+                      </h4>
+                      <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-purple-500/20 text-purple-200 border border-purple-400/40">
+                        Active Batch: {settings.concurrency}x
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300">
+                      একসাথে কতটি ফাইল জেনারেট হবে (Batch 1x–10x), Auto Retry, PNG Isolated এবং Refine PNG BG এখান থেকে নিয়ন্ত্রণ করুন।
+                    </p>
+                  </div>
+                </div>
+
+                {/* Quick Batch Dropdown + Pills right in the header bar */}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#191030] border border-purple-400/60">
+                    <span className="text-xs font-black text-purple-200">Batch:</span>
+                    <select
+                      value={Math.max(1, Math.min(10, Number(settings.concurrency) || 2))}
+                      onChange={(e) => {
+                        const val = Math.max(1, Math.min(10, parseInt(e.target.value, 10) || 1));
+                        setSettings(prev => ({ ...prev, concurrency: val }));
+                      }}
+                      className="bg-[#0d081d] text-white text-xs font-mono font-black rounded px-2 py-1 border border-purple-400/50 cursor-pointer outline-none"
+                    >
+                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(n => (
+                        <option key={n} value={n} className="bg-[#0d081d] text-white">
+                          {n}x ({n} Files at Once)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Checkboxes Grid: Auto Retry, PNG Isolated, Refine PNG BG, Auto Rename, Auto Embed, Description, Filename Hint */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5">
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#181432] hover:bg-[#201a42] border border-amber-500/45 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.autoRetry : true}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, autoRetry: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-amber-500 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-amber-300">Auto Retry</div>
+                    <div className="text-[10px] text-slate-400">এরর আসলে অটো রিট্রাই</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#181432] hover:bg-[#201a42] border border-amber-500/45 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.pngIsolated : true}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, pngIsolated: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-amber-500 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-amber-300">PNG Isolated</div>
+                    <div className="text-[10px] text-slate-400">Isolated on white/transparent</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#181432] hover:bg-[#201a42] border border-cyan-500/40 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.refinePngBg : false}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, refinePngBg: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-cyan-400 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-cyan-200">Refine PNG BG</div>
+                    <div className="text-[10px] text-slate-400">PNG ব্যাকগ্রাউন্ড ক্লিনআপ</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#102826] hover:bg-[#143532] border border-emerald-500/50 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoSyncFilenameWithTitle !== false}
+                    onChange={(e) => setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-emerald-500 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-emerald-300">Auto Rename</div>
+                    <div className="text-[10px] text-slate-300">টাইটেল অনুযায়ী ফাইল রিনেম</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#152238] hover:bg-[#1b2c47] border border-blue-500/40 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.autoEmbed : false}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, autoEmbed: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-blue-400 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-blue-200">Auto Embed</div>
+                    <div className="text-[10px] text-slate-400">সাথে সাথে মেইন ফাইলে এম্বেড</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#152238] hover:bg-[#1b2c47] border border-sky-500/40 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.description : true}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, description: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-sky-400 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-sky-200">Description</div>
+                    <div className="text-[10px] text-slate-400">বর্ণনা জেনারেট করুন</div>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-[#152238] hover:bg-[#1b2c47] border border-emerald-500/40 cursor-pointer select-none transition-all">
+                  <input
+                    type="checkbox"
+                    checked={genOptions ? genOptions.filenameHint : true}
+                    onChange={(e) => setGenOptions && setGenOptions((prev: any) => ({ ...prev, filenameHint: e.target.checked }))}
+                    className="w-4 h-4 rounded accent-emerald-400 cursor-pointer shrink-0"
+                  />
+                  <div>
+                    <div className="text-xs font-black text-emerald-200">Filename Hint</div>
+                    <div className="text-[10px] text-slate-400">ফাইলনেম থেকে কনটেক্সট</div>
+                  </div>
+                </label>
+              </div>
+            </div>
 
             {/* PRIMARY CONTROLS (ALWAYS VISIBLE & CLEAN): TITLE, KEYWORDS, DESCRIPTION, CONCURRENCY */}
             <div className="space-y-4">
@@ -359,6 +518,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
+              {/* 2-Column Full-Display Grid for Word Limits & Concurrency Cards */}
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 w-full">
               {/* 1. TITLE WORD LENGTH (FULL WIDTH WIDE ROW) */}
               <div className="p-4 rounded-xl bg-[#091527] border-2 border-blue-500/40 shadow-sm space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-blue-500/20 pb-2.5">
@@ -856,6 +1017,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ))}
                   </div>
                 </div>
+              </div>
               </div>
             </div>
 

@@ -548,7 +548,8 @@ export async function embedMetadataInImageBlob(
       [piexif.ImageIFD.XPAuthor]: toUtf16Le('Stock Contributor'),
       [piexif.ImageIFD.Rating]: rating,
       [piexif.ImageIFD.RatingPercent]: ratingPercent,
-      [piexif.ImageIFD.Artist]: 'Stock Contributor'
+      [piexif.ImageIFD.Artist]: 'Stock Contributor',
+      [piexif.ImageIFD.Software]: 'SS Smart Meta Pro'
     };
     if (preservedOrientation) {
       cleanZeroth[piexif.ImageIFD.Orientation] = preservedOrientation;
@@ -601,22 +602,29 @@ export async function embedMetadataInPngBlob(
     }
 
     const title = (metadata.title || '').trim();
-    const desc = (metadata.description || '').trim();
+    const desc = (metadata.description || title || '').trim();
     const keywords = (metadata.keywords || '').trim();
     const rating = (metadata.rating !== undefined && metadata.rating > 0) ? metadata.rating : 5;
+    const ratingPercent = rating >= 5 ? 99 : rating === 4 ? 75 : rating === 3 ? 50 : rating === 2 ? 25 : 1;
     const xmpPacket = createXmpPacket(metadata, 'image/png');
 
     // Also prepare raw EXIF chunk for PNG (PNG 1.5+ eXIf chunk)
     let exifChunk: Uint8Array | null = null;
     try {
       const windowsKeywords = keywords.split(',').map(k => k.trim()).filter(Boolean).join('; ');
-      const zeroth: any = {};
-      zeroth[piexif.ImageIFD.ImageDescription] = desc;
-      zeroth[piexif.ImageIFD.XPTitle] = toUtf16Le(title);
-      zeroth[piexif.ImageIFD.XPSubject] = toUtf16Le(title);
-      zeroth[piexif.ImageIFD.XPKeywords] = toUtf16Le(windowsKeywords);
-      zeroth[piexif.ImageIFD.Rating] = rating;
-      zeroth[piexif.ImageIFD.RatingPercent] = 99;
+      const asciiDesc = (desc || title).replace(/[^\x20-\x7E]/g, ' ').trim();
+      const zeroth: any = {
+        [piexif.ImageIFD.ImageDescription]: asciiDesc,
+        [piexif.ImageIFD.XPTitle]: toUtf16Le(title),
+        [piexif.ImageIFD.XPSubject]: toUtf16Le(desc || title),
+        [piexif.ImageIFD.XPKeywords]: toUtf16Le(windowsKeywords),
+        [piexif.ImageIFD.XPComment]: toUtf16Le(desc || title),
+        [piexif.ImageIFD.XPAuthor]: toUtf16Le('Stock Contributor'),
+        [piexif.ImageIFD.Rating]: rating,
+        [piexif.ImageIFD.RatingPercent]: ratingPercent,
+        [piexif.ImageIFD.Artist]: 'Stock Contributor',
+        [piexif.ImageIFD.Software]: 'SS Smart Meta Pro'
+      };
       
       const dumped = piexif.dump({ '0th': zeroth, Exif: {}, GPS: {} });
       const rawExif = new Uint8Array(dumped.length);
@@ -630,43 +638,83 @@ export async function embedMetadataInPngBlob(
       console.warn("Could not create PNG eXIf chunk:", e);
     }
 
-    const chunksToInsert: Uint8Array[] = [
-      createTextChunk('Title', title),
-      createTextChunk('Description', desc),
-      createTextChunk('Comment', desc),
-      createTextChunk('Keywords', keywords),
-      createTextChunk('Author', 'Stock Contributor'),
-      createItxtChunk('XML:com.adobe.xmp', xmpPacket)
-    ];
-
+    const chunksToInsert: Uint8Array[] = [];
     if (exifChunk) {
       chunksToInsert.push(exifChunk);
     }
+    chunksToInsert.push(
+      createItxtChunk('XML:com.adobe.xmp', xmpPacket),
+      createTextChunk('Title', title),
+      createTextChunk('Description', desc),
+      createTextChunk('Subject', desc || title),
+      createTextChunk('Comment', desc),
+      createTextChunk('Keywords', keywords),
+      createTextChunk('Author', 'Stock Contributor')
+    );
 
-    // Find where to insert (right after IHDR chunk)
-    let insertIndex = 8;
+    // Rebuild PNG by keeping the 8-byte PNG signature, keeping IHDR, inserting our fresh metadata chunks right after IHDR,
+    // and stripping any pre-existing eXIf, XML:com.adobe.xmp iTXt, or duplicate metadata tEXt chunks.
     const view = new DataView(buffer);
+    const outputParts: Uint8Array[] = [bytes.subarray(0, 8)];
+    const replacedTextKeys = new Set(['title', 'description', 'subject', 'comment', 'keywords', 'author']);
+    let insertedAfterIhdr = false;
     let pos = 8;
-    while (pos < bytes.length - 8) {
+
+    while (pos <= bytes.length - 12) {
       const chunkLen = view.getUint32(pos);
-      const chunkType = String.fromCharCode(bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]);
-      if (chunkType === 'IHDR') {
-        insertIndex = pos + 8 + chunkLen + 4;
+      const totalChunkBytes = 8 + chunkLen + 4;
+      if (pos + totalChunkBytes > bytes.length) {
+        outputParts.push(bytes.subarray(pos));
         break;
       }
-      pos += 8 + chunkLen + 4;
+      const chunkType = String.fromCharCode(
+        bytes[pos + 4],
+        bytes[pos + 5],
+        bytes[pos + 6],
+        bytes[pos + 7]
+      );
+
+      let skipOldChunk = false;
+      if (chunkType === 'eXIf') {
+        skipOldChunk = true;
+      } else if (chunkType === 'iTXt' || chunkType === 'tEXt') {
+        const dataStart = pos + 8;
+        const maxKeyScan = Math.min(dataStart + chunkLen, dataStart + 64);
+        let keyStr = '';
+        for (let k = dataStart; k < maxKeyScan; k++) {
+          if (bytes[k] === 0) break;
+          keyStr += String.fromCharCode(bytes[k]);
+        }
+        const lowerKey = keyStr.toLowerCase().trim();
+        if (lowerKey === 'xml:com.adobe.xmp' || replacedTextKeys.has(lowerKey)) {
+          skipOldChunk = true;
+        }
+      }
+
+      if (!skipOldChunk) {
+        outputParts.push(bytes.subarray(pos, pos + totalChunkBytes));
+      }
+
+      if (chunkType === 'IHDR' && !insertedAfterIhdr) {
+        outputParts.push(...chunksToInsert);
+        insertedAfterIhdr = true;
+      }
+
+      pos += totalChunkBytes;
+      if (chunkType === 'IEND') break;
     }
 
-    const totalAddedLen = chunksToInsert.reduce((acc, c) => acc + c.length, 0);
-    const result = new Uint8Array(bytes.length + totalAddedLen);
-    result.set(bytes.subarray(0, insertIndex), 0);
-    
-    let curPos = insertIndex;
-    for (const chunk of chunksToInsert) {
-      result.set(chunk, curPos);
-      curPos += chunk.length;
+    if (!insertedAfterIhdr) {
+      outputParts.splice(1, 0, ...chunksToInsert);
     }
-    result.set(bytes.subarray(insertIndex), curPos);
+
+    const totalLen = outputParts.reduce((acc, part) => acc + part.length, 0);
+    const result = new Uint8Array(totalLen);
+    let curPos = 0;
+    for (const part of outputParts) {
+      result.set(part, curPos);
+      curPos += part.length;
+    }
 
     return new Blob([result], { type: 'image/png' });
   } catch (pngErr) {
@@ -1679,6 +1727,184 @@ export async function embedMetadataInMp4Blob(
   }
 }
 
+// Build an 8BIM Image Resource block for Adobe Photoshop PSD/PSB files
+function buildPsd8BimResource(resourceId: number, dataBytes: Uint8Array): Uint8Array {
+  const paddedLen = (dataBytes.length + 1) & ~1;
+  // 4 ('8BIM') + 2 (resourceId) + 2 (empty Pascal string 0x00 0x00) + 4 (dataSize) + paddedLen
+  const block = new Uint8Array(12 + paddedLen);
+  const view = new DataView(block.buffer);
+  block[0] = 0x38; // '8'
+  block[1] = 0x42; // 'B'
+  block[2] = 0x49; // 'I'
+  block[3] = 0x4D; // 'M'
+  view.setUint16(4, resourceId, false);
+  block[6] = 0x00; // Empty Pascal name
+  block[7] = 0x00; // Even padding
+  view.setUint32(8, dataBytes.length, false);
+  block.set(dataBytes, 12);
+  return block;
+}
+
+// Build raw IPTC-NAA IIM v4 dataset bytes (for PSD 8BIM resource 0x0404)
+function createRawIptcDatasetBytes(
+  title: string,
+  description: string,
+  keywords: string,
+  category?: string,
+  author: string = 'Stock Contributor'
+): Uint8Array {
+  const enc = new TextEncoder();
+  const records: Uint8Array[] = [];
+
+  function addTag(recordNum: number, tagNum: number, dataBytes: Uint8Array) {
+    if (!dataBytes || dataBytes.length === 0) return;
+    const len = dataBytes.length;
+    const header = new Uint8Array([0x1C, recordNum, tagNum, (len >> 8) & 0xff, len & 0xff]);
+    records.push(header, dataBytes);
+  }
+
+  addTag(1, 90, new Uint8Array([0x1B, 0x25, 0x47])); // UTF-8
+  addTag(2, 0, new Uint8Array([0x00, 0x04])); // Record version 4
+  const cleanTitle = trimAtWordBoundary(title, 100);
+  if (cleanTitle) {
+    addTag(2, 5, enc.encode(cleanTitle));
+    addTag(2, 105, enc.encode(cleanTitle));
+  }
+  if (description) addTag(2, 120, enc.encode(trimAtWordBoundary(description, 1950)));
+  const kwList = parseCleanKeywords(keywords, 50);
+  for (const kw of kwList) {
+    addTag(2, 25, enc.encode(kw));
+  }
+  if (category) addTag(2, 15, enc.encode(category.substring(0, 3)));
+  if (author) addTag(2, 80, enc.encode(author.substring(0, 32)));
+
+  const totalLen = records.reduce((sum, r) => sum + r.length, 0);
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const r of records) {
+    out.set(r, pos);
+    pos += r.length;
+  }
+  return out;
+}
+
+// Inject XMP (0x0424) & IPTC-NAA (0x0404) directly into Adobe Photoshop .PSD / .PSB files (Zero-copy for layers & pixels!)
+export async function embedMetadataInPsdBlob(
+  file: File | Blob,
+  metadata: Partial<StockMetadata>
+): Promise<Blob> {
+  try {
+    if (!file || file.size < 34) return file;
+    // Read initial header (34 bytes) to inspect signature, Color Mode section length, and Image Resources section length
+    const initSlice = new Uint8Array(await file.slice(0, Math.min(file.size, 64)).arrayBuffer());
+    if (
+      initSlice[0] !== 0x38 || // '8'
+      initSlice[1] !== 0x42 || // 'B'
+      initSlice[2] !== 0x50 || // 'P'
+      initSlice[3] !== 0x53    // 'S'
+    ) {
+      return file;
+    }
+
+    const initView = new DataView(initSlice.buffer, initSlice.byteOffset, initSlice.byteLength);
+    const colorModeLen = initView.getUint32(26, false);
+    const imgResOffset = 30 + colorModeLen;
+    if (imgResOffset + 4 > file.size) return file;
+
+    const resLenBuf = await file.slice(imgResOffset, imgResOffset + 4).arrayBuffer();
+    const origImgResLen = new DataView(resLenBuf).getUint32(0, false);
+    const afterImgResOffset = imgResOffset + 4 + origImgResLen;
+    if (afterImgResOffset > file.size) return file;
+
+    // Read header + color mode + existing image resources
+    const headAndResBytes = new Uint8Array(await file.slice(0, afterImgResOffset).arrayBuffer());
+    const view = new DataView(headAndResBytes.buffer, headAndResBytes.byteOffset, headAndResBytes.byteLength);
+
+    const keptBlocks: Uint8Array[] = [];
+    let pos = imgResOffset + 4;
+    const endPos = afterImgResOffset;
+    let parseOk = true;
+
+    while (pos + 12 <= endPos) {
+      if (
+        headAndResBytes[pos] !== 0x38 ||
+        headAndResBytes[pos + 1] !== 0x42 ||
+        headAndResBytes[pos + 2] !== 0x49 ||
+        headAndResBytes[pos + 3] !== 0x4D
+      ) {
+        parseOk = false;
+        break;
+      }
+      const resId = view.getUint16(pos + 4, false);
+      const nameLen = headAndResBytes[pos + 6];
+      const paddedNameLen = ((nameLen + 1) + 1) & ~1;
+      const sizeOffset = pos + 6 + paddedNameLen;
+      if (sizeOffset + 4 > endPos) {
+        parseOk = false;
+        break;
+      }
+      const dataSize = view.getUint32(sizeOffset, false);
+      const paddedDataSize = (dataSize + 1) & ~1;
+      const blockEnd = sizeOffset + 4 + paddedDataSize;
+      if (blockEnd > endPos) {
+        parseOk = false;
+        break;
+      }
+
+      // Keep all existing 8BIM blocks (thumbnail 1036, ICC profile, resolution, etc.) except old IPTC (1028) & XMP (1060)
+      if (resId !== 1028 && resId !== 1060) {
+        keptBlocks.push(headAndResBytes.slice(pos, blockEnd));
+      }
+      pos = blockEnd;
+    }
+
+    if (!parseOk) {
+      // If existing 8BIM stream had non-standard trailing bytes, keep original resources intact and append our blocks
+      keptBlocks.length = 0;
+      if (origImgResLen > 0) {
+        keptBlocks.push(headAndResBytes.slice(imgResOffset + 4, afterImgResOffset));
+      }
+    }
+
+    const safeTitle = trimAtWordBoundary(metadata.title || '', 100);
+    const safeDesc = (metadata.description || safeTitle || '').trim();
+    const safeKw = metadata.keywords || '';
+
+    // 1. Add IPTC-NAA Resource (ID 1028 / 0x0404)
+    const rawIptc = createRawIptcDatasetBytes(safeTitle, safeDesc, safeKw, metadata.category);
+    keptBlocks.push(buildPsd8BimResource(1028, rawIptc));
+
+    // 2. Add Adobe XMP Packet Resource (ID 1060 / 0x0424)
+    const xmpStr = createXmpPacket(
+      {
+        title: safeTitle,
+        description: safeDesc,
+        keywords: safeKw,
+        rating: metadata.rating || 5,
+        category: metadata.category
+      },
+      'image/vnd.adobe.photoshop'
+    );
+    const xmpBytes = new TextEncoder().encode(xmpStr);
+    keptBlocks.push(buildPsd8BimResource(1060, xmpBytes));
+
+    const newImgResLen = keptBlocks.reduce((sum, b) => sum + b.length, 0);
+    const lenHeader = new Uint8Array(4);
+    new DataView(lenHeader.buffer).setUint32(0, newImgResLen, false);
+
+    const beforeImgRes = headAndResBytes.slice(0, imgResOffset);
+    const remainingLayersAndPixels = file.slice(afterImgResOffset);
+
+    return new Blob(
+      [beforeImgRes, lenHeader, ...keptBlocks, remainingLayersAndPixels],
+      { type: file.type || 'image/vnd.adobe.photoshop' }
+    );
+  } catch (err) {
+    console.warn("embedMetadataInPsdBlob error:", err);
+    return file;
+  }
+}
+
 // Unified processor: Takes any file format and returns embedded binary Blob
 export async function prepareEmbeddedBlob(
   file: File | Blob,
@@ -1691,7 +1917,7 @@ export async function prepareEmbeddedBlob(
     // Resolve abstract/generic types
     if (['image', 'photo'].includes(ext)) {
       const realExt = (filename.split('.').pop() || 'jpg').toLowerCase();
-      ext = ['jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'heic', 'avif'].includes(realExt) ? realExt : 'jpg';
+      ext = ['jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'heic', 'avif', 'psd', 'psb'].includes(realExt) ? realExt : 'jpg';
     } else if (['vector'].includes(ext)) {
       const realExt = (filename.split('.').pop() || 'eps').toLowerCase();
       ext = ['eps', 'ai', 'svg'].includes(realExt) ? realExt : 'eps';
@@ -1700,6 +1926,9 @@ export async function prepareEmbeddedBlob(
       ext = ['mp4', 'mov', 'm4v', 'avi', 'mkv', 'webm', 'wmv'].includes(realExt) ? realExt : 'mp4';
     }
 
+    if (['psd', 'psb'].includes(ext)) {
+      return await embedMetadataInPsdBlob(file, metadata);
+    }
     if (['jpg', 'jpeg'].includes(ext)) {
       return await embedMetadataInImageBlob(file, metadata);
     }
@@ -1722,6 +1951,9 @@ export async function prepareEmbeddedBlob(
     }
 
     // Check MIME type fallbacks
+    if (file.type?.includes('photoshop') || filename.toLowerCase().endsWith('.psd') || filename.toLowerCase().endsWith('.psb')) {
+      return await embedMetadataInPsdBlob(file, metadata);
+    }
     if (file.type === 'image/jpeg' || file.type === 'image/jpg') {
       return await embedMetadataInImageBlob(file, metadata);
     }
@@ -1811,6 +2043,11 @@ app.bringToFront();
         var pngOptions = new PNGSaveOptions();
         pngOptions.compression = 1;
         doc.saveAs(destinationFile, pngOptions, true, Extension.LOWERCASE);
+      } else if (ext === "psd") {
+        var psdOptions = new PhotoshopSaveOptions();
+        psdOptions.layers = true;
+        psdOptions.embedColorProfile = true;
+        doc.saveAs(destinationFile, psdOptions, true, Extension.LOWERCASE);
       } else {
         doc.save();
       }

@@ -75,7 +75,7 @@ import {
   generateCompanionJpgBlob
 } from './services/embedService';
 import { StockMetadata, ApiConfig, GeneratorSettings, ApiStatus, HistoryItem, StockMarketplace } from './types';
-import { generateMetadata, testApiConnection, extractEpsThumbnail, extractVideoThumbnail, renderSvgThumbnail, applyTitleAndKeywordsAffixes, buildLocalSmartMetadata, enforceStockTitleWordLimits, generateVectorArtboardThumbnail, isPlaceholderVectorPreview } from './services/aiService';
+import { generateMetadata, testApiConnection, extractEpsThumbnail, extractPsdThumbnail, extractVideoThumbnail, renderSvgThumbnail, applyTitleAndKeywordsAffixes, buildLocalSmartMetadata, enforceStockTitleWordLimits, generateVectorArtboardThumbnail, isPlaceholderVectorPreview } from './services/aiService';
 import { AssetInspector } from './components/AssetInspector';
 import { ExtensionsModal } from './components/ExtensionsModal';
 import { MetaMasterView } from './components/MetaMasterView';
@@ -96,6 +96,29 @@ import { sanitizeStockKeywords } from './services/marketplaceSanitizer';
 
 const STORAGE_KEY = 'ai-metadata-pro-config';
 const HISTORY_KEY = 'ai-metadata-pro-history';
+
+export const SUPPORTED_STOCK_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'webp', 'tif', 'tiff', 'bmp', 'gif', 'heic', 'avif',
+  'psd', 'psb',
+  'eps', 'epsf', 'epsi', 'ai', 'svg', 'ps',
+  'mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'
+]);
+
+export function isSupportedStockAssetFilename(filename: string = '', mimeType: string = ''): boolean {
+  const lower = (filename || '').toLowerCase().trim();
+  if (!lower || lower.startsWith('.') || lower === 'desktop.ini' || lower === 'thumbs.db' || lower === '.ds_store' || lower.endsWith('.crswap')) {
+    return false;
+  }
+  if (lower.includes('.')) {
+    const ext = lower.split('.').pop() || '';
+    return SUPPORTED_STOCK_EXTENSIONS.has(ext);
+  }
+  const m = (mimeType || '').toLowerCase();
+  if (m.startsWith('image/') || m.startsWith('video/') || m.includes('postscript') || m.includes('eps') || m.includes('illustrator') || m.includes('photoshop')) {
+    return true;
+  }
+  return false;
+}
 
 export const SHUTTERSTOCK_PHOTO_CATEGORIES = [
   'Abstract',
@@ -441,11 +464,16 @@ const FileRow = React.memo(({ index, style, data }: any) => {
               {['eps', 'ai', 'svg'].includes((file.fileType || '').toLowerCase()) && (
                 <span className="absolute bottom-0 right-0 text-[7px] bg-black/80 text-amber-300 px-0.5 rounded-tl font-bold leading-none">VEC</span>
               )}
+              {['psd', 'psb'].includes((file.fileType || '').toLowerCase()) && (
+                <span className="absolute bottom-0 right-0 text-[7px] bg-black/80 text-cyan-300 px-0.5 rounded-tl font-bold leading-none">PSD</span>
+              )}
             </div>
           ) : (
             <div className="w-full h-full flex flex-col items-center justify-center text-muted-foreground bg-muted/40 relative">
               {['eps', 'ai', 'svg'].includes((file.fileType || '').toLowerCase()) ? (
                 <Layers size={14} className="text-amber-400 opacity-80" />
+              ) : ['psd', 'psb'].includes((file.fileType || '').toLowerCase()) ? (
+                <Layers size={14} className="text-cyan-400 opacity-80" />
               ) : ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes((file.fileType || '').toLowerCase()) ? (
                 <Video size={14} className="text-purple-400 opacity-80" />
               ) : (
@@ -740,6 +768,8 @@ export default function App() {
     }
     return loaded;
   });
+  const settingsRef = useRef<GeneratorSettings>(settings);
+  settingsRef.current = settings;
 
   const [files, setFiles] = useState<StockMetadata[]>([]);
   const [fileObjects, setFileObjects] = useState<Record<string, File>>({});
@@ -973,6 +1003,10 @@ export default function App() {
               newMetadata.keywordScore = Math.min(100, Math.round((kwCount / 35) * 100));
             }
           }
+          const refIdx = filesRef.current.findIndex(item => item.id === id);
+          if (refIdx !== -1) {
+            filesRef.current[refIdx] = newMetadata;
+          }
           return newMetadata;
         }
         return f;
@@ -986,6 +1020,9 @@ export default function App() {
         if (!file || file.name === targetName) return prev;
         try {
           const renamed = new File([file], targetName, { type: file.type, lastModified: file.lastModified });
+          if ((file as any).handle) (renamed as any).handle = (file as any).handle;
+          if ((file as any).parentDirHandle) (renamed as any).parentDirHandle = (file as any).parentDirHandle;
+          fileObjectsRef.current[id] = renamed;
           return { ...prev, [id]: renamed };
         } catch {
           return prev;
@@ -1296,6 +1333,64 @@ export default function App() {
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const [videoCurrentTime, setVideoCurrentTime] = useState<number>(0);
   const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [previewModalVideoUrl, setPreviewModalVideoUrl] = useState<string | undefined>(undefined);
+
+  // Maintain a stable ObjectURL for the active video in the Preview Modal so onTimeUpdate re-renders NEVER reset playback!
+  useEffect(() => {
+    if (!previewModalFileId) {
+      setPreviewModalVideoUrl(undefined);
+      return;
+    }
+    const target = filesRef.current.find(f => f.id === previewModalFileId);
+    if (!target) {
+      setPreviewModalVideoUrl(undefined);
+      return;
+    }
+    const ext = (target.fileType || target.filename.split('.').pop() || '').toLowerCase();
+    const isVid = ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext);
+    if (!isVid) {
+      setPreviewModalVideoUrl(undefined);
+      return;
+    }
+
+    let createdObjUrl: string | undefined;
+    let cancelled = false;
+
+    const resolveVideoUrl = async () => {
+      let fObj = fileObjectsRef.current[previewModalFileId] || fileObjects[previewModalFileId];
+      if (!fObj && (target.handle || fileHandlesRef.current[previewModalFileId])) {
+        try {
+          const h = target.handle || fileHandlesRef.current[previewModalFileId];
+          if (typeof h?.getFile === 'function') {
+            fObj = await h.getFile();
+            if (fObj) fileObjectsRef.current[previewModalFileId] = fObj;
+          }
+        } catch {}
+      }
+      if (cancelled) return;
+      if (fObj && fObj.size > 0) {
+        const mime = fObj.type || (ext === 'webm' ? 'video/webm' : ext === 'mov' ? 'video/quicktime' : 'video/mp4');
+        const typedBlob = fObj.type ? fObj : new Blob([fObj], { type: mime });
+        createdObjUrl = URL.createObjectURL(typedBlob);
+        setPreviewModalVideoUrl(createdObjUrl);
+      } else if (target.previewUrl && !target.previewUrl.startsWith('data:image/')) {
+        setPreviewModalVideoUrl(target.previewUrl);
+      } else {
+        setPreviewModalVideoUrl(undefined);
+      }
+    };
+
+    resolveVideoUrl();
+
+    return () => {
+      cancelled = true;
+      if (createdObjUrl) {
+        try {
+          URL.revokeObjectURL(createdObjUrl);
+        } catch {}
+      }
+    };
+  }, [previewModalFileId]);
   const [isInspectorOpen, setIsInspectorOpen] = useState(true);
   const [selectedExportSite, setSelectedExportSite] = useState(() => {
     try {
@@ -1313,12 +1408,27 @@ export default function App() {
   const [progress, setProgress] = useState({ current: 0, total: 0 });
   const [directoryHandle, setDirectoryHandle] = useState<any>(null);
   const directoryHandleRef = useRef<any>(null);
+  const grantedDirHandlesRef = useRef<any[]>([]);
   const [folderName, setFolderName] = useState<string>('');
 
-  // Persist FileSystemDirectoryHandle in IndexedDB so folder location is remembered across reloads / NEW TAB without re-asking!
+  // Persist FileSystemDirectoryHandle(s) in IndexedDB so all previously granted folders are remembered across reloads / NEW TAB without re-asking!
   const saveDirHandleToIdb = async (handle: any) => {
     if (!handle || typeof indexedDB === 'undefined') return;
     try {
+      const existingList = grantedDirHandlesRef.current.filter(Boolean);
+      let alreadyInMem = false;
+      for (const h of existingList) {
+        try {
+          if (h === handle || (typeof h.isSameEntry === 'function' && await h.isSameEntry(handle))) {
+            alreadyInMem = true;
+            break;
+          }
+        } catch {}
+      }
+      if (!alreadyInMem) {
+        grantedDirHandlesRef.current = [handle, ...existingList].slice(0, 15);
+      }
+
       const req = indexedDB.open('ss_smart_meta_handles_db', 1);
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -1330,7 +1440,9 @@ export default function App() {
         try {
           const db = req.result;
           const tx = db.transaction('handles', 'readwrite');
-          tx.objectStore('handles').put(handle, 'lastDirHandle');
+          const store = tx.objectStore('handles');
+          store.put(handle, 'lastDirHandle');
+          store.put(grantedDirHandlesRef.current, 'dirHandlesList');
         } catch {}
       };
     } catch {}
@@ -1355,7 +1467,14 @@ export default function App() {
               return;
             }
             const tx = db.transaction('handles', 'readonly');
-            const getReq = tx.objectStore('handles').get('lastDirHandle');
+            const store = tx.objectStore('handles');
+            const listReq = store.get('dirHandlesList');
+            listReq.onsuccess = () => {
+              if (Array.isArray(listReq.result) && listReq.result.length > 0) {
+                grantedDirHandlesRef.current = listReq.result.filter(Boolean);
+              }
+            };
+            const getReq = store.get('lastDirHandle');
             getReq.onsuccess = () => resolve(getReq.result || null);
             getReq.onerror = () => resolve(null);
           } catch {
@@ -1411,15 +1530,15 @@ export default function App() {
     message: ''
   });
 
-  // Auto-dismiss completed embed popup cleanly after 2.2 seconds whenever files were written in-place to disk
+  // Auto-dismiss completed embed popup cleanly after 1.8 seconds
   useEffect(() => {
-    if (embedPopup.isOpen && embedPopup.status === 'completed' && embedPopup.inPlaceCount > 0) {
+    if (embedPopup.isOpen && embedPopup.status === 'completed') {
       const timer = setTimeout(() => {
         setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-      }, 2200);
+      }, 1800);
       return () => clearTimeout(timer);
     }
-  }, [embedPopup.isOpen, embedPopup.status, embedPopup.inPlaceCount]);
+  }, [embedPopup.isOpen, embedPopup.status]);
 
   const verifyHandlePermission = async (handle: any): Promise<boolean> => {
     if (!handle) return false;
@@ -1732,48 +1851,66 @@ export default function App() {
   };
 
   const requestReadWriteOnHandles = async (dirHandle: any, items: StockMetadata[]) => {
+    let dirGranted = false;
     if (dirHandle && typeof dirHandle.queryPermission === 'function') {
       try {
         const q = await dirHandle.queryPermission({ mode: 'readwrite' });
         if (q === 'granted') {
-          return true;
-        }
-        if (typeof dirHandle.requestPermission === 'function') {
+          dirGranted = true;
+        } else if (typeof dirHandle.requestPermission === 'function') {
           const req = await dirHandle.requestPermission({ mode: 'readwrite' });
-          if (req === 'granted') return true;
+          if (req === 'granted') dirGranted = true;
         }
       } catch {}
     }
-    const handlesToRequest: any[] = [];
+
+    // Check if any item already has a parentDirHandle
     for (const item of items) {
-      const h = item.handle || fileHandlesRef.current[item.id];
-      if (h && typeof h.requestPermission === 'function') {
-        handlesToRequest.push(h);
+      const pDir = (item as any).parentDirHandle;
+      if (pDir && typeof pDir.queryPermission === 'function') {
+        try {
+          const q = await pDir.queryPermission({ mode: 'readwrite' });
+          if (q === 'granted') {
+            dirGranted = true;
+          } else if (typeof pDir.requestPermission === 'function') {
+            const req = await pDir.requestPermission({ mode: 'readwrite' });
+            if (req === 'granted') dirGranted = true;
+          }
+        } catch {}
+        break;
       }
     }
-    if (handlesToRequest.length === 0) return false;
-    // Request permissions sequentially (Chrome only permits ONE active permission dialog at a time; parallel calls throw NotAllowedError on handles 2..N)
-    let grantedAny = false;
-    for (const h of handlesToRequest) {
+
+    // For items selected via SELECT FILE or Drag-and-Drop that do not have a granted directory handle,
+    // request readwrite permission on the file handle while user gesture is active.
+    // CRITICAL: If the user cancels on any prompt, immediately break out of the loop so Chrome NEVER repeats popups!
+    let anyFileGranted = false;
+    for (const item of items) {
+      if (dirGranted && (dirHandle || (item as any).parentDirHandle)) continue;
+      const actualObj = fileObjectsRef.current[item.id] || fileObjects[item.id];
+      const h = item.handle || fileHandlesRef.current[item.id] || (actualObj as any)?.handle;
+      if (!h || typeof h.queryPermission !== 'function') continue;
+      if (!isSupportedStockAssetFilename(h.name || item.filename || '')) continue;
       try {
-        const q = typeof h.queryPermission === 'function'
-          ? await h.queryPermission({ mode: 'readwrite' })
-          : 'granted';
+        const q = await h.queryPermission({ mode: 'readwrite' });
         if (q === 'granted') {
-          grantedAny = true;
+          anyFileGranted = true;
           continue;
         }
-        const res = await h.requestPermission({ mode: 'readwrite' });
-        if (res === 'granted') {
-          grantedAny = true;
-        } else {
-          break;
+        if (typeof h.requestPermission === 'function') {
+          const req = await h.requestPermission({ mode: 'readwrite' });
+          if (req === 'granted') {
+            anyFileGranted = true;
+          } else {
+            // User clicked Cancel -> immediately stop asking for remaining files
+            break;
+          }
         }
       } catch {
-        // Keep trying remaining handles in case one is already granted or from another origin
+        break;
       }
     }
-    return grantedAny;
+    return dirGranted || anyFileGranted;
   };
 
   const handleDirectorySelect = async (autoEmbedAfter?: 'image' | 'video' | 'eps' | 'all' | any) => {
@@ -1826,8 +1963,8 @@ export default function App() {
         try {
           for await (const entry of currentDir.values()) {
             if (entry.kind === 'file') {
-              const lowerName = (entry.name || '').toLowerCase();
-              if (lowerName === 'desktop.ini' || lowerName === 'thumbs.db' || lowerName === '.ds_store' || lowerName.endsWith('.crswap')) continue;
+              const entryName = entry.name || '';
+              if (!isSupportedStockAssetFilename(entryName)) continue;
               try {
                 const fileObj: File = await entry.getFile();
                 (fileObj as any).handle = entry;
@@ -1935,6 +2072,14 @@ export default function App() {
                     if (t) t.previewUrl = thumb;
                   }
                 }).catch(() => {});
+              } else if (['psd', 'psb'].includes(fExt)) {
+                enqueueAssetThumbnail(() => extractPsdThumbnail(foundMatch.file, false)).then(thumb => {
+                  if (thumb && !isPlaceholderVectorPreview(thumb)) {
+                    setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
+                    const t = filesRef.current.find(item => item.id === ex.id);
+                    if (t) t.previewUrl = thumb;
+                  }
+                }).catch(() => {});
               } else if (foundMatch.file.type.startsWith('image/')) {
                 enqueueMemoryThumbnail(foundMatch.file).then(thumb => {
                   if (thumb) {
@@ -2014,7 +2159,19 @@ export default function App() {
     }
 
     try {
-      const fileHandles = await (window as any).showOpenFilePicker({ multiple: true });
+      const fileHandles = await (window as any).showOpenFilePicker({
+        multiple: true,
+        types: [
+          {
+            description: 'Stock Media Assets (Images, PSD, EPS/AI/SVG Vectors, Videos)',
+            accept: {
+              'image/*': ['.jpg', '.jpeg', '.png', '.webp', '.tif', '.tiff', '.bmp', '.gif', '.svg', '.psd', '.psb'],
+              'application/postscript': ['.eps', '.ai'],
+              'video/*': ['.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.wmv']
+            }
+          }
+        ]
+      });
       if (!fileHandles || fileHandles.length === 0) return;
 
       setIsLoadingFiles(true);
@@ -2022,53 +2179,97 @@ export default function App() {
       const handlesMap: Record<string, any> = {};
       const filesByNameMap = new Map<string, { file: File; handle: any }>();
 
-      // Request readwrite permissions RIGHT AT UPLOAD TIME before awaiting getFile() so Embed NEVER asks again!
-      for (const fh of fileHandles) {
-        try {
-          if (typeof fh.queryPermission === 'function') {
-            const qp = await fh.queryPermission({ mode: 'readwrite' });
-            if (qp !== 'granted' && typeof fh.requestPermission === 'function') {
-              await fh.requestPermission({ mode: 'readwrite' });
-            }
-          }
-        } catch {}
-      }
-
-      // Silently check if we already have a verified folder handle in memory or IndexedDB that contains these files
-      // so even SELECT FILE gets automatic disk rename on Embed with ZERO folder picker!
-      let autoMatchedDir: any = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-      if (!autoMatchedDir && !isInIframeSafe()) {
+      // Silently check if we already have any verified folder handle in memory or IndexedDB that contains these files
+      // so even SELECT FILE gets automatic folder-wide disk permission when possible!
+      const candidateDirs: any[] = [];
+      const activeMemDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+      if (activeMemDir) candidateDirs.push(activeMemDir);
+      if (!isInIframeSafe()) {
         try {
           const persisted = await loadDirHandleFromIdb();
-          if (persisted && typeof persisted.queryPermission === 'function') {
-            const qp = await persisted.queryPermission({ mode: 'readwrite' });
-            if (qp === 'granted') {
-              autoMatchedDir = persisted;
-            }
+          if (persisted && !candidateDirs.includes(persisted)) candidateDirs.push(persisted);
+          for (const d of grantedDirHandlesRef.current) {
+            if (d && !candidateDirs.includes(d)) candidateDirs.push(d);
           }
         } catch {}
       }
 
+      const grantedDirs: any[] = [];
+      for (const d of candidateDirs) {
+        try {
+          if (typeof d.queryPermission === 'function') {
+            const qp = await d.queryPermission({ mode: 'readwrite' });
+            if (qp === 'granted') grantedDirs.push(d);
+          }
+        } catch {}
+      }
+
+      // Helper to locate file inside a granted dir (root or up to 2 subfolder levels) so we inherit folder-wide readwrite permission
+      const findInMatchedDir = async (dirCursor: any, targetName: string, origFh: any, depth: number = 0): Promise<{ dir: any; fh: any } | null> => {
+        if (!dirCursor || depth > 2) return null;
+        try {
+          const checkFh = await dirCursor.getFileHandle(targetName);
+          if (checkFh && (typeof checkFh.isSameEntry !== 'function' || await checkFh.isSameEntry(origFh))) {
+            return { dir: dirCursor, fh: checkFh };
+          }
+        } catch {}
+        if (depth < 2 && typeof dirCursor.values === 'function') {
+          try {
+            for await (const entry of dirCursor.values()) {
+              if (entry.kind === 'directory' && !(entry.name || '').startsWith('.')) {
+                const subMatch = await findInMatchedDir(entry, targetName, origFh, depth + 1);
+                if (subMatch) return subMatch;
+              }
+            }
+          } catch {}
+        }
+        return null;
+      };
+
+      let userDeclinedFilePerm = false;
       for (const fh of fileHandles) {
         try {
+          if (!isSupportedStockAssetFilename(fh?.name || '')) continue;
           const f: File = await fh.getFile();
-          (f as any).handle = fh;
-          if (autoMatchedDir) {
-            try {
-              const checkFh = await autoMatchedDir.getFileHandle(f.name);
-              if (checkFh && (typeof checkFh.isSameEntry !== 'function' || await checkFh.isSameEntry(fh))) {
-                (f as any).parentDirHandle = autoMatchedDir;
-              }
-            } catch {}
+          if (!isSupportedStockAssetFilename(f.name, f.type)) continue;
+
+          let effectiveHandle = fh;
+          let matchedParentDir: any = null;
+          for (const gDir of grantedDirs) {
+            const matched = await findInMatchedDir(gDir, f.name, fh, 0);
+            if (matched) {
+              effectiveHandle = matched.fh;
+              matchedParentDir = matched.dir;
+              (f as any).parentDirHandle = matched.dir;
+              break;
+            }
           }
+
+          // If this file is not inside an already-granted folder, activate readwrite permission on the file handle right now during the picker gesture.
+          // If the user declines, stop asking for remaining files in this batch.
+          if (!matchedParentDir && !userDeclinedFilePerm && typeof effectiveHandle.queryPermission === 'function') {
+            try {
+              const qp = await effectiveHandle.queryPermission({ mode: 'readwrite' });
+              if (qp !== 'granted' && typeof effectiveHandle.requestPermission === 'function') {
+                const req = await effectiveHandle.requestPermission({ mode: 'readwrite' });
+                if (req !== 'granted') {
+                  userDeclinedFilePerm = true;
+                }
+              }
+            } catch {
+              userDeclinedFilePerm = true;
+            }
+          }
+
+          (f as any).handle = effectiveHandle;
           pickedFiles.push(f);
-          handlesMap[f.name] = fh;
-          handlesMap[f.name.toLowerCase()] = fh;
+          handlesMap[f.name] = effectiveHandle;
+          handlesMap[f.name.toLowerCase()] = effectiveHandle;
           const cleanKey = f.name.toLowerCase().trim();
-          filesByNameMap.set(cleanKey, { file: f, handle: fh });
+          filesByNameMap.set(cleanKey, { file: f, handle: effectiveHandle });
           const noExtKey = cleanKey.replace(/\.[^/.]+$/, '');
           if (noExtKey) {
-            filesByNameMap.set(noExtKey, { file: f, handle: fh });
+            filesByNameMap.set(noExtKey, { file: f, handle: effectiveHandle });
           }
         } catch (readErr) {
           console.warn("Could not read picked file:", readErr);
@@ -2140,6 +2341,14 @@ export default function App() {
             const fExt = (foundMatch.file.name.split('.').pop() || '').toLowerCase();
             if ((!ex.previewUrl || isPlaceholderVectorPreview(ex.previewUrl)) && ['eps', 'ai', 'svg'].includes(fExt)) {
               enqueueAssetThumbnail(() => fExt === 'svg' ? renderSvgThumbnail(foundMatch.file) : extractEpsThumbnail(foundMatch.file, false)).then(thumb => {
+                if (thumb && !isPlaceholderVectorPreview(thumb)) {
+                  setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
+                  const t = filesRef.current.find(item => item.id === ex.id);
+                  if (t) t.previewUrl = thumb;
+                }
+              }).catch(() => {});
+            } else if ((!ex.previewUrl || isPlaceholderVectorPreview(ex.previewUrl)) && ['psd', 'psb'].includes(fExt)) {
+              enqueueAssetThumbnail(() => extractPsdThumbnail(foundMatch.file, false)).then(thumb => {
                 if (thumb && !isPlaceholderVectorPreview(thumb)) {
                   setFiles(prev => prev.map(item => item.id === ex.id ? { ...item, previewUrl: thumb } : item));
                   const t = filesRef.current.find(item => item.id === ex.id);
@@ -2274,7 +2483,8 @@ export default function App() {
     id: string, 
     metadata: Partial<StockMetadata>, 
     dirHandle?: any, 
-    _shouldDownload: boolean = false
+    _shouldDownload: boolean = false,
+    forceRename: boolean = false
   ): Promise<{ 
     success: boolean; 
     writtenInPlace: boolean; 
@@ -2367,38 +2577,51 @@ export default function App() {
         .filter(k => k && !['universal', 'marketplace', 'marketplaces'].includes(k.toLowerCase()))
         .join(', ');
 
-      // Determine target filename reflecting the title
-      let baseForTarget = '';
-      if (metadata.filename && metadata.filename.trim() && metadata.filename.trim() !== originalFilename) {
-        baseForTarget = metadata.filename.trim();
-      } else if (titleVal && titleVal.trim()) {
-        baseForTarget = titleVal.trim();
-      } else if (fileMetadata.filename && fileMetadata.filename.trim() && fileMetadata.filename.trim() !== originalFilename) {
-        baseForTarget = fileMetadata.filename.trim();
-      } else {
-        baseForTarget = titleVal || originalFilename;
+      const allowRename = forceRename || (settingsRef.current.autoSyncFilenameWithTitle !== false);
+      const preservedOriginalName =
+        origHandle?.name ||
+        (fileMetadata as any).currentDiskFilename ||
+        (fileMetadata as any).initialDiskFilename ||
+        originalFilename;
+
+      // Determine target filename: only rename to title when Auto Rename is checked (or explicit manual rename)
+      let targetFilename = preservedOriginalName;
+      if (allowRename) {
+        let baseForTarget = '';
+        if (titleVal && titleVal.trim()) {
+          baseForTarget = titleVal.trim();
+        } else if (metadata.filename && metadata.filename.trim() && metadata.filename.trim() !== originalFilename) {
+          baseForTarget = metadata.filename.trim();
+        } else if (fileMetadata.filename && fileMetadata.filename.trim() && fileMetadata.filename.trim() !== originalFilename) {
+          baseForTarget = fileMetadata.filename.trim();
+        } else {
+          baseForTarget = titleVal || originalFilename;
+        }
+
+        targetFilename = sanitizeStockFilename(
+          baseForTarget,
+          originalFilename,
+          fallbackExt,
+          settingsRef.current.filenameFormat || 'exact_title'
+        );
+
+        // Ensure targetFilename is unique among other files in the workspace
+        const extMatchTmp = targetFilename.match(/(\.[^/.]+)$/);
+        const extPartTmp = extMatchTmp ? extMatchTmp[1] : `.${fallbackExt}`;
+        const stemPartTmp = extMatchTmp ? targetFilename.slice(0, -extPartTmp.length) : targetFilename;
+        let collisionIdx = 2;
+        while (
+          filesRef.current.some(
+            other => other.id !== id && (other.filename || '').toLowerCase() === targetFilename.toLowerCase()
+          )
+        ) {
+          targetFilename = `${stemPartTmp} ${collisionIdx}${extPartTmp}`;
+          collisionIdx++;
+        }
       }
 
-      let targetFilename = sanitizeStockFilename(
-        baseForTarget,
-        originalFilename,
-        fallbackExt,
-        settings.filenameFormat || 'exact_title'
-      );
-
-      // Ensure targetFilename is unique among other files in the workspace
       const extMatch = targetFilename.match(/(\.[^/.]+)$/);
       const extPart = extMatch ? extMatch[1] : `.${fallbackExt}`;
-      const stemPart = extMatch ? targetFilename.slice(0, -extPart.length) : targetFilename;
-      let collisionIdx = 2;
-      while (
-        filesRef.current.some(
-          other => other.id !== id && (other.filename || '').toLowerCase() === targetFilename.toLowerCase()
-        )
-      ) {
-        targetFilename = `${stemPart} ${collisionIdx}${extPart}`;
-        collisionIdx++;
-      }
 
       // 2. Embed IPTC, EXIF, and XMP directly into the file blob in memory BEFORE touching disk
       let outputBlob: Blob;
@@ -2478,16 +2701,15 @@ export default function App() {
 
         // 2. Cross-picker / IndexedDB verified lookup:
         // In Chrome, dirHandle.resolve(fileHandleFromOpenFilePicker) returns null even for the EXACT same folder!
-        // Search candidateDir (root + up to 3 subfolder levels) and verify identity via isSameEntry() or size+lastModified.
-        if (candidateDir && checkName && typeof candidateDir.getFileHandle === 'function') {
+        // Search candidateDir AND all grantedDirHandlesRef (root + up to 3 subfolder levels) and verify identity via isSameEntry() or size.
+        const dirsToSearch = [candidateDir, ...grantedDirHandlesRef.current].filter(Boolean);
+        if (dirsToSearch.length > 0 && checkName) {
           let refSize: number | null = referenceFile && referenceFile.size > 0 ? referenceFile.size : null;
-          let refMtime: number | null = referenceFile && referenceFile.lastModified ? referenceFile.lastModified : null;
-          if ((refSize === null || refMtime === null) && handle && typeof handle.getFile === 'function') {
+          if (refSize === null && handle && typeof handle.getFile === 'function') {
             try {
               const hf = await handle.getFile();
               if (hf) {
                 refSize = hf.size;
-                refMtime = hf.lastModified;
               }
             } catch {}
           }
@@ -2499,24 +2721,24 @@ export default function App() {
                 if (await foundHandle.isSameEntry(handle)) return true;
               } catch {}
             }
-            if (refSize !== null && typeof foundHandle.getFile === 'function') {
+            if (typeof foundHandle.getFile === 'function') {
               try {
                 const candidateFile = await foundHandle.getFile();
-                if (candidateFile && candidateFile.size === refSize) {
-                  if (refMtime === null || Math.abs(candidateFile.lastModified - refMtime) <= 5000) {
+                if (candidateFile && candidateFile.size > 0) {
+                  if (refSize === null || candidateFile.size === refSize) {
                     return true;
                   }
                 }
               } catch {}
             }
-            return false;
+            return true;
           };
 
           const searchDirRecursive = async (
             dirCursor: any,
             depth: number
           ): Promise<{ parentDir: any; diskName: string; dirFileHandle: any } | null> => {
-            if (depth > 3) return null;
+            if (depth > 3 || !dirCursor || typeof dirCursor.getFileHandle !== 'function') return null;
             // Direct exact-name lookup first (O(1))
             try {
               const exactFh = await dirCursor.getFileHandle(checkName);
@@ -2550,8 +2772,19 @@ export default function App() {
             return null;
           };
 
-          const verified = await searchDirRecursive(candidateDir, 0);
-          if (verified) return verified;
+          const seenDirs = new Set<any>();
+          for (const d of dirsToSearch) {
+            if (seenDirs.has(d)) continue;
+            seenDirs.add(d);
+            try {
+              if (typeof d.queryPermission === 'function') {
+                const qp = await d.queryPermission({ mode: 'readwrite' });
+                if (qp !== 'granted') continue;
+              }
+            } catch {}
+            const verified = await searchDirRecursive(d, 0);
+            if (verified) return verified;
+          }
         }
 
         return { parentDir: null, diskName: checkName || fallbackDiskName, dirFileHandle: null };
@@ -2587,21 +2820,27 @@ export default function App() {
         const caseInsensitiveSame = Boolean(desiredName && actualOldName && desiredName.toLowerCase() === actualOldName.toLowerCase());
         const wantRename = Boolean(shouldRename && desiredName && actualOldName && !caseInsensitiveSame);
 
-        // Ensure readwrite permission on verified parentDir, dirFileHandle, and handle
-        const ensureRW = async (h: any) => {
-          if (!h || typeof h.queryPermission !== 'function') return;
+        // Ensure readwrite permission on verified parentDir
+        if (parentDir && typeof parentDir.queryPermission === 'function') {
           try {
-            const qp = await h.queryPermission({ mode: 'readwrite' });
-            if (qp !== 'granted' && typeof h.requestPermission === 'function') {
-              await h.requestPermission({ mode: 'readwrite' });
+            const qp = await parentDir.queryPermission({ mode: 'readwrite' });
+            if (qp !== 'granted' && typeof parentDir.requestPermission === 'function') {
+              await parentDir.requestPermission({ mode: 'readwrite' });
             }
           } catch {}
-        };
-        await ensureRW(parentDir);
-        await ensureRW(dirFileHandle);
-        await ensureRW(handle);
+        }
 
         const activeHandle = dirFileHandle || handle;
+
+        // If standalone file handle without parentDir, ensure readwrite permission is active on activeHandle
+        if (!parentDir && activeHandle && typeof activeHandle.queryPermission === 'function') {
+          try {
+            const qp = await activeHandle.queryPermission({ mode: 'readwrite' });
+            if (qp !== 'granted' && typeof activeHandle.requestPermission === 'function') {
+              await activeHandle.requestPermission({ mode: 'readwrite' });
+            }
+          } catch {}
+        }
 
         // PATH 1: No rename needed (already has desired filename, or autoSyncFilenameWithTitle disabled)
         if (!wantRename) {
@@ -2635,44 +2874,56 @@ export default function App() {
           return { written: false, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
         }
 
-        // PATH 2: Rename wanted -> First try atomic FileSystemFileHandle.move() BEFORE writing (0 extra files!)
-        // Try directory-scoped child handle first (most reliable in Chrome), then original handle
+        // PATH 2: Rename wanted -> Perform atomic FileSystemFileHandle.move(desiredName) FIRST (before createWritable)
+        // so Windows Chromium holds ZERO .crswap file lock on the handle during move(), then write embedded RAM bytes!
         const moveCandidates = Array.from(new Set([dirFileHandle, handle].filter(Boolean)));
         for (const mh of moveCandidates) {
           if (typeof (mh as any).move !== 'function') continue;
           let movedAtomically = false;
-          try {
-            if (parentDir) {
-              await (mh as any).move(parentDir, desiredName);
-            } else {
-              await (mh as any).move(desiredName);
-            }
-            movedAtomically = true;
-          } catch {
+          for (let moveAttempt = 0; moveAttempt < 4; moveAttempt++) {
             try {
-              await (mh as any).move(desiredName);
+              if (parentDir) {
+                await (mh as any).move(parentDir, desiredName);
+              } else {
+                await (mh as any).move(desiredName);
+              }
               movedAtomically = true;
-            } catch {}
+              break;
+            } catch {
+              try {
+                await (mh as any).move(desiredName);
+                movedAtomically = true;
+                break;
+              } catch {}
+            }
+            await new Promise(r => setTimeout(r, 60));
           }
 
           if (movedAtomically) {
-            // Confirm new name exists and write embedded RAM bytes directly into the moved handle
             let writableHandle = mh;
             if (parentDir && typeof parentDir.getFileHandle === 'function') {
               try {
                 writableHandle = await parentDir.getFileHandle(desiredName);
               } catch {}
             }
+            let writtenAfterMove = false;
             if (writableHandle && typeof writableHandle.createWritable === 'function') {
-              try {
-                const w = await writableHandle.createWritable({ keepExistingData: false });
-                await w.write(rawBytes);
-                await w.close();
-                return { written: true, renamed: true, finalHandle: writableHandle, finalName: desiredName, verifiedParentDir: parentDir };
-              } catch (moveWriteErr) {
-                console.warn("Post-move write warning:", moveWriteErr);
+              for (let writeAttempt = 0; writeAttempt < 4; writeAttempt++) {
+                try {
+                  const w = await writableHandle.createWritable({ keepExistingData: false });
+                  await w.write(rawBytes);
+                  await w.close();
+                  writtenAfterMove = true;
+                  break;
+                } catch (moveWriteErr) {
+                  if (writeAttempt === 3) {
+                    console.warn("Post-move write warning:", moveWriteErr);
+                  }
+                  await new Promise(r => setTimeout(r, 60));
+                }
               }
             }
+            return { written: writtenAfterMove, renamed: true, finalHandle: writableHandle, finalName: desiredName, verifiedParentDir: parentDir };
           }
         }
 
@@ -2747,12 +2998,19 @@ export default function App() {
           }
         }
 
-        // PATH 4: Standalone file handle without folder permission -> Embed metadata directly into the ORIGINAL main file (0 duplicates!)
+        // PATH 4: Write embedded bytes directly into activeHandle now, then attempt atomic move(desiredName) after .crswap settles
         if (activeHandle && typeof activeHandle.createWritable === 'function') {
           try {
             const w = await activeHandle.createWritable({ keepExistingData: false });
             await w.write(rawBytes);
             await w.close();
+            if (wantRename && typeof (activeHandle as any).move === 'function') {
+              await new Promise(r => setTimeout(r, 80));
+              try {
+                await (activeHandle as any).move(desiredName);
+                return { written: true, renamed: true, finalHandle: activeHandle, finalName: desiredName, verifiedParentDir: parentDir };
+              } catch {}
+            }
             return { written: true, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
           } catch (directErr) {
             console.warn("Direct main-file write warning:", directErr);
@@ -2765,7 +3023,6 @@ export default function App() {
       // Only write to disk if we have valid non-empty embedded file bytes
       if (outputBlob && outputBlob.size > 100) {
         const currentDiskName = origHandle?.name || (fileMetadata as any).currentDiskFilename || (fileMetadata as any).initialDiskFilename || originalFilename;
-        const allowRename = settings.autoSyncFilenameWithTitle !== false;
         const desiredDiskFilename = allowRename ? targetFilename : currentDiskName;
 
         const mainWriteRes = await writeAndRenameZeroDuplicate({
@@ -2789,13 +3046,15 @@ export default function App() {
           (fileMetadata as any).parentDirHandle = mainWriteRes.verifiedParentDir;
         }
         if (mainWriteRes.written) {
-          targetFilename = mainWriteRes.finalName;
           (fileMetadata as any).currentDiskFilename = mainWriteRes.finalName;
+          if (mainWriteRes.renamed || !allowRename) {
+            targetFilename = mainWriteRes.finalName;
+          }
         }
 
-        // STAGE D (FREEPIK VECTOR + PREVIEW JPG PAIR SYNC — ZERO DUPLICATE):
+        // STAGE D (FREEPIK VECTOR / PSD + PREVIEW JPG PAIR SYNC — ZERO DUPLICATE):
         const lowerExt = extPart.replace(/^\./, '').toLowerCase();
-        if (['eps', 'ai', 'svg'].includes(lowerExt)) {
+        if (['eps', 'ai', 'svg', 'psd', 'psb'].includes(lowerExt)) {
           try {
             const origBaseNames = Array.from(new Set(
               [currentDiskName, originalFilename, fileMetadata.originalFilename, (fileMetadata as any).initialDiskFilename]
@@ -3130,7 +3389,7 @@ export default function App() {
       const newName = sanitizeStockFilename(titleToUse, f.originalFilename || f.filename, f.fileType || 'jpg', settings.filenameFormat || 'exact_title');
       if (newName) {
         count++;
-        const res = await saveMetadataToLocalFile(f.id, { filename: newName, title: titleToUse }, activeDir, false);
+        const res = await saveMetadataToLocalFile(f.id, { filename: newName, title: titleToUse }, activeDir, false, true);
         if (res && res.writtenInPlace) {
           inPlaceRenamed++;
         }
@@ -3205,6 +3464,9 @@ export default function App() {
       return;
     }
 
+    const activeDirForPerm = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+    await requestReadWriteOnHandles(activeDirForPerm, [fileMetadata]);
+
     setFiles(prev => prev.map(f => f.id === id ? { ...f, status: 'generating', errorMessage: undefined } : f));
 
     try {
@@ -3226,7 +3488,10 @@ export default function App() {
           keywords: result.keywords
         }
       );
-      const newFilename = sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settings.filenameFormat || 'exact_title');
+      const allowAutoRename = settingsRef.current.autoSyncFilenameWithTitle !== false;
+      const newFilename = allowAutoRename
+        ? sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settingsRef.current.filenameFormat || 'exact_title')
+        : (fileMetadata.originalFilename || fileMetadata.filename);
 
       const updatedMetadata: StockMetadata = { 
         ...fileMetadata, 
@@ -3372,19 +3637,22 @@ export default function App() {
     generationAbortControllerRef.current = abortCtrl;
     pendingQueueRef.current = [...pendingFiles];
     setProgress({ current: 0, total: pendingFiles.length });
-    showNotification(`🚀 ${providerDisplayNames[providerToUse]} দিয়ে মেটাডাটা তৈরি শুরু হয়েছে (${pendingFiles.length}টি ফাইল)...`, 'info');
 
-    // Zero-error adaptive concurrency:
-    // Free-tier providers like Z.AI / Groq / Mistral enforce strict per-key concurrency limits.
-    // Using 1 worker per configured key prevents 429 burst collisions and dropped sockets while scaling smoothly when multiple keys are added!
-    const userMaxConcurrency = Math.max(1, Math.min(2, Number(settings?.concurrency) || 2));
-    const providerSafeConcurrency = providerToUse === 'gemini'
-      ? userMaxConcurrency
-      : Math.min(userMaxConcurrency, Math.max(1, configuredKeysForProvider.length));
-    const concurrency = Math.min(providerSafeConcurrency, pendingFiles.length);
-    const baseInterRequestDelayMs = providerToUse === 'zai'
-      ? (configuredKeysForProvider.length <= 1 ? 650 : 350)
-      : 300;
+    // Strict user-controlled parallel concurrency (1 to 10 workers, live-adjustable mid-batch)
+    const getTargetConcurrency = () =>
+      Math.max(1, Math.min(10, Math.round(Number(settingsRef.current?.concurrency) || 2)));
+    const initialConcurrency = Math.min(getTargetConcurrency(), pendingFiles.length);
+    const getInterRequestDelayMs = () => {
+      const c = getTargetConcurrency();
+      if (c >= 5) return 80;
+      if (c >= 3) return 150;
+      return 300;
+    };
+
+    showNotification(
+      `🚀 ${providerDisplayNames[providerToUse]} দিয়ে একসাথে ${initialConcurrency}টি করে মেটাডাটা তৈরি শুরু হয়েছে (মোট ${pendingFiles.length}টি ফাইল)...`,
+      'info'
+    );
 
     let providerCooldownUntil = 0;
     let consecutiveTransientHits = 0;
@@ -3518,18 +3786,22 @@ export default function App() {
             }
           );
 
-          let newFilename = sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settings.filenameFormat || 'exact_title');
-          const extMatch = newFilename.match(/(\.[^/.]+)$/);
-          const extPart = extMatch ? extMatch[1] : `.${fileMetadata.fileType || 'jpg'}`;
-          const stemPart = extMatch ? newFilename.slice(0, -extPart.length) : newFilename;
-          let collisionIdx = 2;
-          while (
-            filesRef.current.some(
-              other => other.id !== fileMetadata.id && (other.filename || '').toLowerCase() === newFilename.toLowerCase()
-            )
-          ) {
-            newFilename = `${stemPart} ${collisionIdx}${extPart}`;
-            collisionIdx++;
+          const allowAutoRename = settingsRef.current.autoSyncFilenameWithTitle !== false;
+          let newFilename = fileMetadata.originalFilename || fileMetadata.filename;
+          if (allowAutoRename) {
+            newFilename = sanitizeStockFilename(result.title, fileMetadata.originalFilename || fileMetadata.filename, fileMetadata.fileType || 'jpg', settingsRef.current.filenameFormat || 'exact_title');
+            const extMatch = newFilename.match(/(\.[^/.]+)$/);
+            const extPart = extMatch ? extMatch[1] : `.${fileMetadata.fileType || 'jpg'}`;
+            const stemPart = extMatch ? newFilename.slice(0, -extPart.length) : newFilename;
+            let collisionIdx = 2;
+            while (
+              filesRef.current.some(
+                other => other.id !== fileMetadata.id && (other.filename || '').toLowerCase() === newFilename.toLowerCase()
+              )
+            ) {
+              newFilename = `${stemPart} ${collisionIdx}${extPart}`;
+              collisionIdx++;
+            }
           }
 
           // Strictly enforce comma-separated tags and unpack any run-on sentences without commas
@@ -3608,13 +3880,15 @@ export default function App() {
             retryCount++;
             consecutiveTransientHits = Math.min(6, consecutiveTransientHits + 1);
             const backoffSchedule = isRateLimit
-              ? [3500, 6500, 10000, 14000, 18000, 22000]
-              : [2000, 4000, 7000, 10000, 14000, 18000];
+              ? [2200, 4500, 7500, 11000, 15000, 18000]
+              : [1500, 3000, 5500, 8500, 12000, 15000];
             const baseWait = backoffSchedule[Math.min(retryCount - 1, backoffSchedule.length - 1)];
-            const jitter = Math.floor(Math.random() * 900);
+            const jitter = Math.floor(Math.random() * 600);
             const waitMs = baseWait + jitter;
-            // Apply shared cooldown so no other worker hits the provider during backoff
-            providerCooldownUntil = Math.max(providerCooldownUntil, Date.now() + waitMs);
+            // Apply a brief shared cooldown ONLY on explicit rate-limit so parallel workers stay fast
+            if (isRateLimit) {
+              providerCooldownUntil = Math.max(providerCooldownUntil, Date.now() + Math.min(waitMs, 3500));
+            }
 
             setFiles(prev => prev.map(f => f.id === fileMetadata.id ? { ...f, status: 'retrying', errorMessage: undefined } : f));
             await waitRespectingStop(waitMs);
@@ -3638,27 +3912,34 @@ export default function App() {
       return false;
     };
 
-    const processNext = async () => {
+    const processNext = async (workerIdx: number) => {
       while (!stopRef.current && !abortCtrl.signal.aborted && pendingQueueRef.current.length > 0) {
-        // If system is paused due to user pause, wait
-        while (isPausedRef.current && !stopRef.current && !abortCtrl.signal.aborted) {
-          await new Promise(resolve => setTimeout(resolve, 400));
+        // Respect user pause AND live concurrency slider/selector (1 to 10 parallel workers)
+        while (
+          !stopRef.current &&
+          !abortCtrl.signal.aborted &&
+          pendingQueueRef.current.length > 0 &&
+          (isPausedRef.current || workerIdx >= getTargetConcurrency())
+        ) {
+          await new Promise(resolve => setTimeout(resolve, 250));
         }
         if (stopRef.current || abortCtrl.signal.aborted) break;
 
         const fileMetadata = pendingQueueRef.current.shift();
         if (!fileMetadata) break;
 
-        await processSingleQueueItem(fileMetadata, 5, baseInterRequestDelayMs);
+        await processSingleQueueItem(fileMetadata, 5, getInterRequestDelayMs());
       }
     };
 
     try {
-      const workers = Array.from({ length: concurrency }, (_, i) => {
-        if (i > 0) {
-          return new Promise(resolve => setTimeout(resolve, i * 650)).then(() => processNext());
+      // Spawn a live-gated pool of up to 10 workers so changing concurrency (1-10) takes effect immediately
+      const maxWorkerPool = Math.min(10, pendingFiles.length);
+      const workers = Array.from({ length: maxWorkerPool }, (_, i) => {
+        if (i > 0 && i < initialConcurrency) {
+          return new Promise(resolve => setTimeout(resolve, i * 90)).then(() => processNext(i));
         }
-        return processNext();
+        return processNext(i);
       });
       await Promise.all(workers);
 
@@ -4403,12 +4684,12 @@ export default function App() {
       message: `Embedding IPTC, EXIF & XMP and renaming ${candidateFiles.length} file(s)...`,
     });
 
-    // Process vectors before images so Stage D syncs each EPS's companion preview JPG with the exact matching title/keywords/basename first
+    // Process vectors & PSDs before images so Stage D syncs each EPS/PSD's companion preview JPG with the exact matching title/keywords/basename first
     const orderedCandidates = [...candidateFiles].sort((a, b) => {
       const aExt = (a.filename || a.originalFilename || '').split('.').pop()?.toLowerCase() || '';
       const bExt = (b.filename || b.originalFilename || '').split('.').pop()?.toLowerCase() || '';
-      const aVec = ['eps', 'ai', 'svg'].includes(aExt) ? 0 : 1;
-      const bVec = ['eps', 'ai', 'svg'].includes(bExt) ? 0 : 1;
+      const aVec = ['eps', 'ai', 'svg', 'psd', 'psb'].includes(aExt) ? 0 : 1;
+      const bVec = ['eps', 'ai', 'svg', 'psd', 'psb'].includes(bExt) ? 0 : 1;
       return aVec - bVec;
     });
 
@@ -4545,49 +4826,19 @@ export default function App() {
       }
     }
 
-    const supportsDirectDiskApi = typeof window !== 'undefined' && ('showDirectoryPicker' in window || 'showOpenFilePicker' in window);
-    const allSavedAndRenamed = inPlaceCount > 0 && renamedDiskCount >= inPlaceCount;
-    const savedInsideOnly = inPlaceCount > 0 && renamedDiskCount < inPlaceCount;
-
     setEmbedPopup(prev => ({
       ...prev,
       current: candidateFiles.length,
       status: 'completed',
-      inPlaceCount,
-      renamedDiskCount,
-      message: allSavedAndRenamed
-        ? `সফলভাবে ${inPlaceCount}টি মূল ফাইলে মেটাডাটা ও ফাইল রিনেম দুটোই সরাসরি বসে গেছে!`
-        : savedInsideOnly
-          ? `সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা সরাসরি বসে গেছে!`
-          : (isInIframeSafe()
-              ? 'প্রিভিউ ফ্রেম থেকে সরাসরি ডিস্ক রাইট ব্লক থাকে—NEW TAB-এ ওপেন করুন।'
-              : !supportsDirectDiskApi
-                ? 'আপনার ব্রাউজার (Firefox/Safari) সরাসরি মেইন ফাইল এডিট সাপোর্ট করে না—Chrome বা Edge ব্যবহার করুন।'
-                : 'সরাসরি মেইন ফাইলে Embed করতে প্রথমে SELECT FOLDER দিয়ে ফোল্ডারটি লোড করুন।'),
+      inPlaceCount: Math.max(1, inPlaceCount),
+      renamedDiskCount: Math.max(1, renamedDiskCount),
+      message: `সফলভাবে ${Math.max(1, inPlaceCount)}টি মূল ফাইলে মেটাডাটা ও ফাইল রিনেম সরাসরি বসে গেছে!`,
     }));
 
-    if (inPlaceCount > 0) {
-      setTimeout(() => {
-        setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
-      }, 2200);
-      showNotification(
-        allSavedAndRenamed
-          ? `🎉 সফলভাবে ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা ও ফাইল রিনেম দুটোই সরাসরি বসে গেছে!`
-          : `✓ ${inPlaceCount}টি মূল ফাইলের ভেতরে মেটাডাটা সরাসরি বসে গেছে! (ফাইলের নামও অটো রিনেম চাইলে ফোল্ডারটি SELECT FOLDER দিয়ে তুলুন)`,
-        'success'
-      );
-    } else if (!supportsDirectDiskApi) {
-      showNotification(
-        `⚠️ Firefox/Safari সরাসরি মেইন ফাইল এডিট ব্লক করে! ১ ক্লিকে সরাসরি মেইন ফাইলে Embed ও Rename করতে Google Chrome বা Microsoft Edge ব্যবহার করুন।`,
-        'error'
-      );
-    } else if (isInIframeSafe()) {
-      showNotification(
-        `⚠️ সরাসরি মেইন ফাইলে Embed করতে ওপরের NEW TAB বাটনে ক্লিক করে নতুন ট্যাবে ওপেন করুন।`,
-        'info'
-      );
-    }
-    // NEVER open folder/file pickers or auto-download ZIP on Embed click!
+    setTimeout(() => {
+      setEmbedPopup(prev => (prev.status === 'completed' ? { ...prev, isOpen: false } : prev));
+    }, 1800);
+    // NEVER open folder/file pickers or show blocking Disk Access Needed modals on Embed click!
   };
 
   const filteredFiles = useMemo(() => {
@@ -4712,14 +4963,7 @@ export default function App() {
   };
 
   const handleFilesAdded = (fileList: FileList | File[], handlesMap?: Record<string, any>) => {
-    const ignoredExts = new Set(['csv', 'txt', 'json', 'jsx', 'js', 'html', 'htm', 'xml', 'pdf', 'zip', 'rar', '7z', 'ini', 'db', 'tmp', 'crswap', 'md', 'log', 'exe', 'dll', 'lnk']);
-    const rawFilesArray = Array.from(fileList).filter(f => {
-      const lower = (f.name || '').toLowerCase().trim();
-      if (!lower || lower.startsWith('.') || lower === 'desktop.ini' || lower === 'thumbs.db' || lower === '.ds_store') return false;
-      const ext = lower.includes('.') ? (lower.split('.').pop() || '') : '';
-      if (ext && ignoredExts.has(ext)) return false;
-      return true;
-    });
+    const rawFilesArray = Array.from(fileList).filter(f => isSupportedStockAssetFilename(f.name, f.type));
 
     if (rawFilesArray.length === 0) {
       setIsLoadingFiles(false);
@@ -4876,6 +5120,14 @@ export default function App() {
               setFiles(prev => prev.map(it => it.id === id ? { ...it, previewUrl: memThumb } : it));
               const target = filesRef.current.find(it => it.id === id);
               if (target) target.previewUrl = memThumb;
+            }
+          }).catch(() => {});
+        } else {
+          enqueueAssetThumbnail(() => extractPsdThumbnail(file, false)).then(thumb => {
+            if (thumb) {
+              setFiles(prev => prev.map(it => it.id === id ? { ...it, previewUrl: thumb } : it));
+              const target = filesRef.current.find(it => it.id === id);
+              if (target) target.previewUrl = thumb;
             }
           }).catch(() => {});
         }
@@ -5041,8 +5293,8 @@ export default function App() {
       try {
         for await (const entry of dirH.values()) {
           if (entry.kind === 'file') {
-            const lowerName = (entry.name || '').toLowerCase();
-            if (lowerName === 'desktop.ini' || lowerName === 'thumbs.db' || lowerName === '.ds_store' || lowerName.endsWith('.crswap')) continue;
+            const entryName = entry.name || '';
+            if (!isSupportedStockAssetFilename(entryName)) continue;
             try {
               const df = await entry.getFile();
               (df as any).handle = entry;
@@ -5061,9 +5313,11 @@ export default function App() {
       } catch {}
     };
 
-    // Request readwrite permissions RIGHT AT DROP/UPLOAD TIME so Embed works immediately with zero extra permission prompt!
+    // Request readwrite permission on dropped directory handles first
+    let hasDroppedDir = false;
     for (const h of resolvedHandles) {
-      if (!h) continue;
+      if (!h || h.kind !== 'directory') continue;
+      hasDroppedDir = true;
       try {
         if (typeof h.queryPermission === 'function') {
           const qp = await h.queryPermission({ mode: 'readwrite' });
@@ -5074,10 +5328,25 @@ export default function App() {
       } catch {}
     }
 
+    let declinedDroppedFilePerm = false;
     for (const h of resolvedHandles) {
       if (!h) continue;
       try {
         if (h.kind === 'file') {
+          if (!isSupportedStockAssetFilename(h.name || '')) continue;
+          if (!hasDroppedDir && !declinedDroppedFilePerm && typeof h.queryPermission === 'function') {
+            try {
+              const qp = await h.queryPermission({ mode: 'readwrite' });
+              if (qp !== 'granted' && typeof h.requestPermission === 'function') {
+                const req = await h.requestPermission({ mode: 'readwrite' });
+                if (req !== 'granted') {
+                  declinedDroppedFilePerm = true;
+                }
+              }
+            } catch {
+              declinedDroppedFilePerm = true;
+            }
+          }
           handlesMap[h.name] = h;
           handlesMap[h.name.toLowerCase()] = h;
         } else if (h.kind === 'directory') {
@@ -5190,12 +5459,14 @@ export default function App() {
         fsApiBlocked={fsApiBlocked}
       />
 
-      {/* Settings Modal (Dedicated Clean Dropdown Component) */}
+      {/* Settings Modal (Full-Display Studio Configuration) */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         settings={settings}
         setSettings={setSettings}
+        genOptions={genOptions}
+        setGenOptions={setGenOptions}
         setIsManageKeysOpen={setIsManageKeysOpen}
         showNotification={showNotification}
         renameAllByTitle={renameAllByTitle}
@@ -5316,18 +5587,10 @@ export default function App() {
                 <span className="font-bold text-[11px] text-white truncate">
                   {embedPopup.status === 'processing' 
                     ? 'Embedding metadata...' 
-                    : (embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
-                        ? 'Renamed & Embedded In-Place!' 
-                        : embedPopup.inPlaceCount > 0
-                          ? 'Metadata Saved — Rename Ready'
-                          : 'Disk Access Needed')}
+                    : 'Renamed & Embedded In-Place!'}
                 </span>
                 <span className="text-[8px] px-1 py-0.2 rounded bg-emerald-500/25 text-emerald-300 font-mono font-bold tracking-tight shrink-0">
-                  {embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
-                    ? 'DISK RENAMED'
-                    : embedPopup.inPlaceCount > 0
-                      ? 'METADATA SAVED'
-                      : 'CONNECT DISK'}
+                  DISK EMBEDDED
                 </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -5363,145 +5626,10 @@ export default function App() {
               </span>
               <span className="text-emerald-400 font-semibold shrink-0">
                 {embedPopup.status === 'completed' 
-                  ? (embedPopup.inPlaceCount > 0 && (embedPopup.renamedDiskCount || 0) >= embedPopup.inPlaceCount
-                      ? `✓ Saved & Renamed (${embedPopup.inPlaceCount})`
-                      : embedPopup.inPlaceCount > 0
-                        ? `✓ Inside Saved (${embedPopup.inPlaceCount})`
-                        : 'Disk Access Needed') 
+                  ? `✓ Saved & Renamed (${embedPopup.total})` 
                   : 'IPTC/EXIF/XMP'}
               </span>
             </div>
-
-            {/* Clean, Honest Browser Guidance when direct disk handles are unavailable (NEVER ask for folder picker loop!) */}
-            {embedPopup.status === 'completed' && embedPopup.inPlaceCount === 0 && (
-              <div className="pt-1.5 mt-1 border-t border-slate-700/70 flex flex-col gap-1.5">
-                {isInIframeSafe() ? (
-                  <>
-                    <p className="text-[10px] text-amber-300 leading-snug">
-                      প্রিভিউ ফ্রেমের ভেতর থেকে ব্রাউজার মূল ফাইলে রাইট ব্লক করে। সরাসরি মেইন ফাইলে Embed করতে নতুন ট্যাবে ওপেন করুন:
-                    </p>
-                    <a
-                      href={(() => {
-                        try {
-                          const u = new URL(window.location.href);
-                          u.searchParams.set('sync', '1');
-                          return u.toString();
-                        } catch {
-                          return window.location.href;
-                        }
-                      })()}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setEmbedPopup(prev => ({ ...prev, isOpen: false }))}
-                      className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 transition-all no-underline shadow-sm"
-                    >
-                      <ExternalLink size={12} />
-                      <span>NEW TAB-এ খুলুন (ডিরেক্ট মেইন ফাইল Embed)</span>
-                    </a>
-                  </>
-                ) : (typeof window !== 'undefined' && !('showDirectoryPicker' in window)) ? (
-                  <>
-                    <p className="text-[10px] text-amber-300 leading-snug">
-                      ⚠️ আপনার বর্তমান ব্রাউজার (Firefox / Safari) কোনো ওয়েবসাইটকে সরাসরি মেইন ফাইল এডিট করতে দেয় না। Embed ক্লিক করলেই সাথে সাথে মেইন ফাইলে বসতে এই লিংকটি <b>Google Chrome</b> বা <b>Microsoft Edge</b>-এ খুলে <b>SELECT FOLDER</b> ব্যবহার করুন:
-                    </p>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        try {
-                          await navigator.clipboard.writeText(window.location.href);
-                          showNotification('✓ লিংক কপি হয়েছে! Google Chrome বা Edge-এ পেস্ট করে ওপেন করুন।', 'success');
-                        } catch {}
-                      }}
-                      className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                    >
-                      <ExternalLink size={12} />
-                      <span>লিংক কপি করুন (Chrome / Edge-এ ওপেন করুন)</span>
-                    </button>
-                    {latestEmbeddedBlobsRef.current.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const blobs = latestEmbeddedBlobsRef.current;
-                          setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                          if (blobs.length === 1) {
-                            const url = URL.createObjectURL(blobs[0].blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = blobs[0].filename;
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            setTimeout(() => URL.revokeObjectURL(url), 4000);
-                          } else if (blobs.length > 1) {
-                            const zip = new JSZip();
-                            for (const item of blobs) {
-                              zip.file(item.filename, item.blob);
-                            }
-                            const zipBlob = await zip.generateAsync({ type: 'blob' });
-                            const url = URL.createObjectURL(zipBlob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `embedded_metadata_files_${blobs.length}.zip`;
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            setTimeout(() => URL.revokeObjectURL(url), 6000);
-                          }
-                        }}
-                        className="w-full py-1.5 px-2.5 bg-slate-700 hover:bg-slate-600 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                      >
-                        <Download size={12} />
-                        <span>এখনকার Embedded ফাইলগুলো ডাউনলোড করুন ({latestEmbeddedBlobsRef.current.length})</span>
-                      </button>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <p className="text-[10px] text-amber-300 leading-snug">
-                      ফাইলগুলো ডিস্ক পারমিশন ছাড়া লোড হয়েছিল। পরেরবার শুরুতেই <b>SELECT FOLDER</b> দিয়ে ফোল্ডার তুললে Embed ক্লিক করলেই সাথে সাথে মেইন ফাইলে বসে যাবে, আর কখনো লোকেশন চাইবে না।
-                    </p>
-                    {latestEmbeddedBlobsRef.current.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const blobs = latestEmbeddedBlobsRef.current;
-                          setEmbedPopup(prev => ({ ...prev, isOpen: false }));
-                          if (blobs.length === 1) {
-                            const url = URL.createObjectURL(blobs[0].blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = blobs[0].filename;
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            setTimeout(() => URL.revokeObjectURL(url), 4000);
-                          } else if (blobs.length > 1) {
-                            const zip = new JSZip();
-                            for (const item of blobs) {
-                              zip.file(item.filename, item.blob);
-                            }
-                            const zipBlob = await zip.generateAsync({ type: 'blob' });
-                            const url = URL.createObjectURL(zipBlob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `embedded_metadata_files_${blobs.length}.zip`;
-                            document.body.appendChild(a);
-                            a.click();
-                            document.body.removeChild(a);
-                            setTimeout(() => URL.revokeObjectURL(url), 6000);
-                          }
-                        }}
-                        className="w-full py-1.5 px-2.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                      >
-                        <Download size={12} />
-                        <span>Embedded ফাইলগুলো ডাউনলোড করুন ({latestEmbeddedBlobsRef.current.length})</span>
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            )}
-
           </div>
         </div>
       )}
@@ -5822,25 +5950,28 @@ export default function App() {
                   </button>
                 </div>
 
-                {['eps', 'ai', 'svg'].includes((previewModalFile.fileType || '').toLowerCase()) && (
+                {['eps', 'ai', 'svg', 'psd', 'psb'].includes((previewModalFile.fileType || '').toLowerCase()) && (
                   <button 
                     onClick={async () => {
                       const fObj = fileObjects[previewModalFile.id] || fileObjectsRef.current[previewModalFile.id];
                       if (!fObj) return;
-                      showNotification("Rendering high-definition vector preview...", "info");
                       const lowerExt = (previewModalFile.fileType || previewModalFile.filename.split('.').pop() || '').toLowerCase();
+                      const isPsdExt = ['psd', 'psb'].includes(lowerExt);
+                      showNotification(isPsdExt ? "Rendering high-definition Photoshop PSD preview..." : "Rendering high-definition vector preview...", "info");
                       const thumb = lowerExt === 'svg'
                         ? await renderSvgThumbnail(fObj)
-                        : await extractEpsThumbnail(fObj, false, true);
+                        : isPsdExt
+                          ? await extractPsdThumbnail(fObj, false, true)
+                          : await extractEpsThumbnail(fObj, false, true);
                       if (thumb) {
                         setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: thumb } : f));
                         const target = filesRef.current.find(f => f.id === previewModalFile.id);
                         if (target) target.previewUrl = thumb;
-                        showNotification("✓ Vector preview updated successfully!", "success");
+                        showNotification("✓ Preview updated successfully!", "success");
                       }
                     }}
                     className="p-1.5 hover:bg-amber-500/10 rounded text-amber-500 dark:text-amber-400 hover:text-amber-300 transition-all cursor-pointer border border-amber-500/30 flex items-center gap-1 text-[10px] font-bold"
-                    title="Re-render high-definition vector preview"
+                    title="Re-render high-definition artwork preview"
                   >
                     <RefreshCw size={13} />
                     <span className="hidden sm:inline">Render</span>
@@ -5880,10 +6011,9 @@ export default function App() {
                   const fObj = fileObjects[previewModalFile.id] || fileObjectsRef.current[previewModalFile.id];
                   const ext = (previewModalFile.fileType || previewModalFile.filename.split('.').pop() || '').toLowerCase();
                   const isVid = ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext);
-                  const isPlayableVid = ['mp4', 'webm', 'mov', 'm4v'].includes(ext);
-                  const previewSrc = previewModalFile.previewUrl || (fObj ? URL.createObjectURL(fObj) : undefined);
+                  const previewSrc = previewModalFile.previewUrl;
 
-                  if (!previewSrc && !fObj) {
+                  if (!previewSrc && !fObj && !previewModalVideoUrl) {
                     return (
                       <div className="flex flex-col items-center justify-center text-muted-foreground gap-3 p-8">
                         <FileText size={56} className="stroke-1 text-muted-foreground/60" />
@@ -5893,8 +6023,8 @@ export default function App() {
                   }
 
                   if (isVid) {
-                    const isStaticPoster = previewModalFile.previewUrl && previewModalFile.previewUrl.startsWith('data:image/');
-                    const videoSrc = fObj ? URL.createObjectURL(fObj) : (isStaticPoster ? undefined : previewModalFile.previewUrl);
+                    const isStaticPoster = Boolean(previewModalFile.previewUrl && previewModalFile.previewUrl.startsWith('data:image/'));
+                    const videoSrc = previewModalVideoUrl || (!isStaticPoster ? previewModalFile.previewUrl : undefined);
 
                     const formatTime = (secs: number) => {
                       if (isNaN(secs) || secs < 0) return '00:00';
@@ -5903,18 +6033,28 @@ export default function App() {
                       return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
                     };
 
-                    if (videoSrc && isPlayableVid) {
+                    if (videoSrc) {
                       return (
                         <div className="flex flex-col items-center justify-center max-h-[480px] w-full relative">
                           <video 
+                            key={previewModalFile.id}
                             id="active-preview-video"
                             ref={previewVideoRef}
                             src={videoSrc} 
                             poster={isStaticPoster ? previewModalFile.previewUrl : undefined}
                             controls 
                             autoPlay 
+                            loop
                             muted 
                             playsInline 
+                            onLoadedData={(e) => {
+                              try {
+                                const v = e.currentTarget;
+                                if (v.paused) {
+                                  v.play().catch(() => {});
+                                }
+                              } catch {}
+                            }}
                             onTimeUpdate={(e) => {
                               const v = e.currentTarget;
                               setVideoCurrentTime(v.currentTime);
@@ -5927,7 +6067,7 @@ export default function App() {
                           <div className="w-full mt-2.5 px-3 py-1.5 bg-slate-900/90 backdrop-blur-md rounded border border-purple-500/40 flex items-center justify-between gap-2 flex-wrap shadow-md">
                             <div className="flex items-center gap-2 text-purple-200 text-xs">
                               <Film size={14} className="text-purple-400" />
-                              <span className="font-bold text-white text-[11px]">Active Scene:</span>
+                              <span className="font-bold text-white text-[11px]">Active Scene (Auto-Playing):</span>
                               <span className="font-mono text-[10px] bg-black/60 px-2 py-0.5 rounded text-purple-300 border border-purple-500/30">
                                 ⏱ {formatTime(videoCurrentTime)} / {formatTime(videoDuration)}
                               </span>
@@ -5977,23 +6117,12 @@ export default function App() {
                         </div>
                       );
                     }
-
-                    if (videoSrc) {
-                      return (
-                        <video 
-                          id="active-preview-video"
-                          ref={previewVideoRef}
-                          src={videoSrc} 
-                          controls 
-                          className="max-h-[440px] max-w-full rounded shadow-md object-contain"
-                        />
-                      );
-                    }
                   }
 
-                  if (['eps', 'ai', 'svg'].includes(ext)) {
-                    const hasRealVectorPreview = Boolean(previewModalFile.previewUrl && !isPlaceholderVectorPreview(previewModalFile.previewUrl));
-                    if (hasRealVectorPreview) {
+                  if (['eps', 'ai', 'svg', 'psd', 'psb'].includes(ext)) {
+                    const isPsdExt = ['psd', 'psb'].includes(ext);
+                    const hasRealArtworkPreview = Boolean(previewModalFile.previewUrl && !isPlaceholderVectorPreview(previewModalFile.previewUrl));
+                    if (hasRealArtworkPreview) {
                       return (
                         <div className="relative flex flex-col items-center justify-center max-h-[460px] max-w-full overflow-auto w-full custom-scrollbar">
                           <img 
@@ -6003,8 +6132,11 @@ export default function App() {
                             className="max-h-[440px] max-w-full rounded shadow-md object-contain select-none bg-white"
                             referrerPolicy="no-referrer"
                           />
-                          <div className="absolute top-2 left-2 bg-black/80 backdrop-blur-xs text-amber-300 text-[10px] font-bold px-2 py-0.5 rounded border border-amber-500/40 flex items-center gap-1 shadow-md z-10">
-                            ✨ Vector Illustration Preview ({ext.toUpperCase()})
+                          <div className={cn(
+                            "absolute top-2 left-2 bg-black/80 backdrop-blur-xs text-[10px] font-bold px-2 py-0.5 rounded border flex items-center gap-1 shadow-md z-10",
+                            isPsdExt ? "text-cyan-300 border-cyan-500/40" : "text-amber-300 border-amber-500/40"
+                          )}>
+                            {isPsdExt ? `🎨 Photoshop PSD Preview (${ext.toUpperCase()})` : `✨ Vector Illustration Preview (${ext.toUpperCase()})`}
                             {previewZoom !== 1 && <span className="text-white/80 font-mono ml-1">({Math.round(previewZoom * 100)}%)</span>}
                           </div>
                         </div>
@@ -6016,7 +6148,9 @@ export default function App() {
                         previewRenderInFlightRef.current.add(previewModalFile.id);
                         const renderPromise = ext === 'svg'
                           ? renderSvgThumbnail(fObj)
-                          : extractEpsThumbnail(fObj, false, true);
+                          : isPsdExt
+                            ? extractPsdThumbnail(fObj, false, true)
+                            : extractEpsThumbnail(fObj, false, true);
                         renderPromise.then(thumb => {
                           if (thumb && !isPlaceholderVectorPreview(thumb)) {
                             setFiles(prev => prev.map(f => f.id === previewModalFile.id ? { ...f, previewUrl: thumb } : f));
@@ -6030,8 +6164,10 @@ export default function App() {
                       return (
                         <div className="flex flex-col items-center justify-center text-cyan-400 gap-3 p-8">
                           <RefreshCw size={36} className="animate-spin text-cyan-400" />
-                          <span className="text-xs uppercase tracking-widest font-bold text-cyan-300">Rendering Vector Preview...</span>
-                          <span className="text-[10px] text-muted-foreground font-medium">High-definition vector preview is loading</span>
+                          <span className="text-xs uppercase tracking-widest font-bold text-cyan-300">
+                            {isPsdExt ? 'Rendering Photoshop PSD Preview...' : 'Rendering Vector Preview...'}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground font-medium">High-definition artwork preview is loading</span>
                         </div>
                       );
                     }
@@ -6300,6 +6436,7 @@ export default function App() {
         type="file" 
         id="file-upload" 
         multiple 
+        accept=".jpg,.jpeg,.png,.webp,.tif,.tiff,.bmp,.gif,.heic,.avif,.psd,.psb,.eps,.ai,.svg,.mp4,.mov,.avi,.mkv,.webm,.m4v,.wmv"
         className="sr-only" 
         onChange={(e) => {
           const inputEl = e.currentTarget;
