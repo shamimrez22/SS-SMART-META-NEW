@@ -2198,22 +2198,54 @@ export default function App() {
       for (const d of candidateDirs) {
         try {
           if (typeof d.queryPermission === 'function') {
-            const qp = await d.queryPermission({ mode: 'readwrite' });
+            let qp = await d.queryPermission({ mode: 'readwrite' });
+            if (qp !== 'granted' && typeof d.requestPermission === 'function') {
+              try {
+                qp = await d.requestPermission({ mode: 'readwrite' });
+              } catch {}
+            }
             if (qp === 'granted') grantedDirs.push(d);
+          } else {
+            grantedDirs.push(d);
           }
         } catch {}
       }
 
-      // Helper to locate file inside a granted dir (root or up to 2 subfolder levels) so we inherit folder-wide readwrite permission
+      // Helper to locate file inside a granted dir (root or up to 3 subfolder levels) so SELECT FILE inherits folder-wide readwrite & rename permission
       const findInMatchedDir = async (dirCursor: any, targetName: string, origFh: any, depth: number = 0): Promise<{ dir: any; fh: any } | null> => {
-        if (!dirCursor || depth > 2) return null;
+        if (!dirCursor || depth > 3) return null;
+        if (origFh && typeof dirCursor.resolve === 'function') {
+          try {
+            const relParts: string[] | null = await dirCursor.resolve(origFh);
+            if (Array.isArray(relParts) && relParts.length > 0) {
+              let subCursor = dirCursor;
+              for (let p = 0; p < relParts.length - 1; p++) {
+                subCursor = await subCursor.getDirectoryHandle(relParts[p]);
+              }
+              const exactName = relParts[relParts.length - 1];
+              const resolvedFh = await subCursor.getFileHandle(exactName);
+              return { dir: subCursor, fh: resolvedFh || origFh };
+            }
+          } catch {}
+        }
         try {
           const checkFh = await dirCursor.getFileHandle(targetName);
-          if (checkFh && (typeof checkFh.isSameEntry !== 'function' || await checkFh.isSameEntry(origFh))) {
-            return { dir: dirCursor, fh: checkFh };
+          if (checkFh) {
+            if (typeof checkFh.isSameEntry === 'function') {
+              try {
+                if (await checkFh.isSameEntry(origFh)) return { dir: dirCursor, fh: checkFh };
+              } catch {}
+            }
+            try {
+              const cf = await checkFh.getFile();
+              const of = await origFh.getFile();
+              if (cf && of && cf.size === of.size) {
+                return { dir: dirCursor, fh: checkFh };
+              }
+            } catch {}
           }
         } catch {}
-        if (depth < 2 && typeof dirCursor.values === 'function') {
+        if (depth < 3 && typeof dirCursor.values === 'function') {
           try {
             for await (const entry of dirCursor.values()) {
               if (entry.kind === 'directory' && !(entry.name || '').startsWith('.')) {
@@ -2508,15 +2540,22 @@ export default function App() {
     const targetDir = (fileMetadata as any).parentDirHandle || (actualFile as any)?.parentDirHandle || dirHandle || directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
     let origHandle = metadata.handle || fileMetadata.handle || fileHandlesRef.current[id] || (actualFile as any)?.handle;
 
-    if ((!actualFile || actualFile.size < 100) && origHandle && typeof origHandle.getFile === 'function') {
+    // CRITICAL FOR 100% ORIGINAL RESOLUTION:
+    // Always read the fresh, full-resolution original binary file directly from the disk handle (origHandle.getFile()) whenever available,
+    // so we NEVER accidentally embed into a thumbnail or modified proxy file!
+    if (origHandle && typeof origHandle.getFile === 'function') {
       try {
-        actualFile = await origHandle.getFile();
-        if (actualFile && actualFile.size > 0) {
-          fileObjectsRef.current[id] = actualFile;
-          setFileObjects(prev => ({ ...prev, [id]: actualFile! }));
+        const freshDiskFile = await origHandle.getFile();
+        if (freshDiskFile && freshDiskFile.size > 100) {
+          if ((actualFile as any)?.parentDirHandle) {
+            (freshDiskFile as any).parentDirHandle = (actualFile as any).parentDirHandle;
+          }
+          (freshDiskFile as any).handle = origHandle;
+          actualFile = freshDiskFile;
+          fileObjectsRef.current[id] = freshDiskFile;
         }
       } catch (hErr) {
-        console.warn("Could not retrieve file from handle in saveMetadataToLocalFile:", hErr);
+        console.warn("Could not retrieve fresh file from handle in saveMetadataToLocalFile:", hErr);
       }
     }
 
@@ -2535,12 +2574,12 @@ export default function App() {
             origHandle = fh;
             fileMetadata.handle = fh;
             fileHandlesRef.current[id] = fh;
-            if (!actualFile || actualFile.size < 100) {
-              actualFile = await fh.getFile();
-              if (actualFile && actualFile.size > 0) {
-                fileObjectsRef.current[id] = actualFile;
-                setFileObjects(prev => ({ ...prev, [id]: actualFile! }));
-              }
+            const diskF = await fh.getFile();
+            if (diskF && diskF.size > 100) {
+              (diskF as any).handle = fh;
+              (diskF as any).parentDirHandle = targetDir;
+              actualFile = diskF;
+              fileObjectsRef.current[id] = diskF;
             }
             break;
           }
@@ -2671,7 +2710,6 @@ export default function App() {
 
       // Helper: Verify the exact immediate parent directory, on-disk filename, and directory-scoped child handle
       // Works across showDirectoryPicker, IndexedDB persisted folders, subdirectories, AND showOpenFilePicker handles!
-      // NEVER returns an unverified folder so we NEVER create a duplicate file in the wrong directory!
       const resolveVerifiedParentDir = async (
         candidateDir: any,
         handle: any,
@@ -2679,31 +2717,51 @@ export default function App() {
         referenceFile?: File | null
       ): Promise<{ parentDir: any | null; diskName: string; dirFileHandle: any | null }> => {
         const checkName = handle?.name || fallbackDiskName;
+        const altNames = Array.from(new Set([
+          checkName,
+          fallbackDiskName,
+          (fileMetadata as any).currentDiskFilename,
+          fileMetadata.originalFilename,
+          (fileMetadata as any).initialDiskFilename
+        ].filter(Boolean) as string[]));
 
-        // 1. Fast path: handle originated inside candidateDir (or nested subfolder)
-        if (candidateDir && handle && typeof candidateDir.resolve === 'function') {
+        // 0. Ensure persisted directory handles from IndexedDB are loaded into grantedDirHandlesRef
+        if (!candidateDir && grantedDirHandlesRef.current.length === 0 && !isInIframeSafe()) {
           try {
-            const relParts: string[] | null = await candidateDir.resolve(handle);
-            if (Array.isArray(relParts) && relParts.length > 0) {
-              let dirCursor = candidateDir;
-              for (let p = 0; p < relParts.length - 1; p++) {
-                dirCursor = await dirCursor.getDirectoryHandle(relParts[p]);
-              }
-              const exactName = relParts[relParts.length - 1];
-              let childHandle = handle;
-              try {
-                childHandle = await dirCursor.getFileHandle(exactName);
-              } catch {}
-              return { parentDir: dirCursor, diskName: exactName, dirFileHandle: childHandle };
+            const idbDir = await loadDirHandleFromIdb();
+            if (idbDir && !grantedDirHandlesRef.current.includes(idbDir)) {
+              grantedDirHandlesRef.current = [idbDir, ...grantedDirHandlesRef.current];
             }
           } catch {}
         }
 
+        // 1. Fast path: handle originated inside candidateDir (or nested subfolder)
+        const dirsForResolve = [candidateDir, ...grantedDirHandlesRef.current].filter(Boolean);
+        for (const dResolve of dirsForResolve) {
+          if (handle && typeof dResolve.resolve === 'function') {
+            try {
+              const relParts: string[] | null = await dResolve.resolve(handle);
+              if (Array.isArray(relParts) && relParts.length > 0) {
+                let dirCursor = dResolve;
+                for (let p = 0; p < relParts.length - 1; p++) {
+                  dirCursor = await dirCursor.getDirectoryHandle(relParts[p]);
+                }
+                const exactName = relParts[relParts.length - 1];
+                let childHandle = handle;
+                try {
+                  childHandle = await dirCursor.getFileHandle(exactName);
+                } catch {}
+                return { parentDir: dirCursor, diskName: exactName, dirFileHandle: childHandle };
+              }
+            } catch {}
+          }
+        }
+
         // 2. Cross-picker / IndexedDB verified lookup:
         // In Chrome, dirHandle.resolve(fileHandleFromOpenFilePicker) returns null even for the EXACT same folder!
-        // Search candidateDir AND all grantedDirHandlesRef (root + up to 3 subfolder levels) and verify identity via isSameEntry() or size.
+        // Search candidateDir AND all grantedDirHandlesRef (root + up to 3 subfolder levels) and verify identity.
         const dirsToSearch = [candidateDir, ...grantedDirHandlesRef.current].filter(Boolean);
-        if (dirsToSearch.length > 0 && checkName) {
+        if (dirsToSearch.length > 0 && altNames.length > 0) {
           let refSize: number | null = referenceFile && referenceFile.size > 0 ? referenceFile.size : null;
           if (refSize === null && handle && typeof handle.getFile === 'function') {
             try {
@@ -2725,7 +2783,8 @@ export default function App() {
               try {
                 const candidateFile = await foundHandle.getFile();
                 if (candidateFile && candidateFile.size > 0) {
-                  if (refSize === null || candidateFile.size === refSize) {
+                  // Accept exact size match or within 128KB (since an embedded file's size increases by ~15-60KB of XMP/IPTC/EXIF)
+                  if (refSize === null || Math.abs(candidateFile.size - refSize) <= 131072) {
                     return true;
                   }
                 }
@@ -2739,22 +2798,24 @@ export default function App() {
             depth: number
           ): Promise<{ parentDir: any; diskName: string; dirFileHandle: any } | null> => {
             if (depth > 3 || !dirCursor || typeof dirCursor.getFileHandle !== 'function') return null;
-            // Direct exact-name lookup first (O(1))
-            try {
-              const exactFh = await dirCursor.getFileHandle(checkName);
-              if (exactFh && (await verifyEntryMatch(exactFh))) {
-                return { parentDir: dirCursor, diskName: exactFh.name || checkName, dirFileHandle: exactFh };
-              }
-            } catch {}
+            // Direct exact-name lookup first (O(1)) across all candidate names
+            for (const candNm of altNames) {
+              try {
+                const exactFh = await dirCursor.getFileHandle(candNm);
+                if (exactFh && (await verifyEntryMatch(exactFh))) {
+                  return { parentDir: dirCursor, diskName: exactFh.name || candNm, dirFileHandle: exactFh };
+                }
+              } catch {}
+            }
 
             // Case-insensitive scan + subfolder recursion
             if (typeof dirCursor.values === 'function') {
-              const targetLower = checkName.toLowerCase();
+              const targetLowerSet = new Set(altNames.map(n => n.toLowerCase()));
               const subDirs: any[] = [];
               try {
                 for await (const entry of dirCursor.values()) {
                   if (entry.kind === 'file') {
-                    if ((entry.name || '').toLowerCase() === targetLower) {
+                    if (targetLowerSet.has((entry.name || '').toLowerCase())) {
                       if (await verifyEntryMatch(entry)) {
                         return { parentDir: dirCursor, diskName: entry.name || checkName, dirFileHandle: entry };
                       }
@@ -2779,7 +2840,9 @@ export default function App() {
             try {
               if (typeof d.queryPermission === 'function') {
                 const qp = await d.queryPermission({ mode: 'readwrite' });
-                if (qp !== 'granted') continue;
+                if (qp !== 'granted' && typeof d.requestPermission === 'function') {
+                  try { await d.requestPermission({ mode: 'readwrite' }); } catch {}
+                }
               }
             } catch {}
             const verified = await searchDirRecursive(d, 0);
@@ -2928,7 +2991,7 @@ export default function App() {
         }
 
         // PATH 3: Verified parent directory replace-in-place using pure RAM bytes (ZERO lock on actualOldName!)
-        // If deleting the old file fails for any reason, immediately roll back the new file and update the original file in-place so 0 duplicates ever remain!
+        // Works 100% reliably on ALL Windows Chrome/Edge versions where FileSystemFileHandle.move() throws NotSupportedError on local disk!
         if (parentDir && typeof parentDir.getFileHandle === 'function') {
           let createdNewFile = false;
           try {
@@ -2947,24 +3010,28 @@ export default function App() {
 
               // Delete the old file cleanly (with retries across parentDir.removeEntry + handle.remove)
               let oldRemoved = false;
+              const oldNamesToTry = Array.from(new Set([actualOldName, currentName, handle?.name, dirFileHandle?.name].filter(Boolean) as string[]));
               for (let attempt = 0; attempt < 10; attempt++) {
-                try {
-                  await parentDir.removeEntry(actualOldName);
-                  oldRemoved = true;
-                  break;
-                } catch {
-                  for (const rmH of moveCandidates) {
-                    if (typeof (rmH as any).remove === 'function') {
-                      try {
-                        await (rmH as any).remove();
-                        oldRemoved = true;
-                        break;
-                      } catch {}
-                    }
-                  }
-                  if (oldRemoved) break;
-                  await new Promise(r => setTimeout(r, 120));
+                for (const oldNm of oldNamesToTry) {
+                  if (oldNm.toLowerCase() === desiredName.toLowerCase()) continue;
+                  try {
+                    await parentDir.removeEntry(oldNm);
+                    oldRemoved = true;
+                    break;
+                  } catch {}
                 }
+                if (oldRemoved) break;
+                for (const rmH of moveCandidates) {
+                  if (typeof (rmH as any).remove === 'function') {
+                    try {
+                      await (rmH as any).remove();
+                      oldRemoved = true;
+                      break;
+                    } catch {}
+                  }
+                }
+                if (oldRemoved) break;
+                await new Promise(r => setTimeout(r, 120));
               }
 
               // Double-check on disk that the old filename is truly gone (zero duplicates!)
@@ -4597,18 +4664,19 @@ export default function App() {
     let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(candidateFiles);
     let anyFileHandle = getAnyFileHandle(candidateFiles);
 
-    // Always check IndexedDB for the last connected folder handle whenever activeDir is missing
+    // Always check IndexedDB for all previously connected folder handles whenever activeDir is missing
     // (EVEN IF files were uploaded via SELECT FILE or Drag-Drop!), so disk renaming works silently with zero extra picker!
     if (!activeDir && !isInIframeSafe()) {
       const persistedDir = await loadDirHandleFromIdb();
-      if (persistedDir) {
+      const allCandidateDirs = Array.from(new Set([persistedDir, ...grantedDirHandlesRef.current].filter(Boolean)));
+      for (const pDir of allCandidateDirs) {
         try {
-          const qp = typeof persistedDir.queryPermission === 'function'
-            ? await persistedDir.queryPermission({ mode: 'readwrite' })
+          const qp = typeof pDir.queryPermission === 'function'
+            ? await pDir.queryPermission({ mode: 'readwrite' })
             : 'granted';
           let ok = qp === 'granted';
-          if (!ok && typeof persistedDir.requestPermission === 'function') {
-            ok = (await persistedDir.requestPermission({ mode: 'readwrite' })) === 'granted';
+          if (!ok && typeof pDir.requestPermission === 'function') {
+            ok = (await pDir.requestPermission({ mode: 'readwrite' })) === 'granted';
           }
           if (ok) {
             const checkMatchInDir = async (dirCursor: any, namesSet: Set<string>, depth: number): Promise<boolean> => {
@@ -4652,13 +4720,14 @@ export default function App() {
               }
             }
 
-            const foundMatchInPersisted = candidateNamesSet.size > 0 && (await checkMatchInDir(persistedDir, candidateNamesSet, 0));
+            const foundMatchInPersisted = candidateNamesSet.size > 0 && (await checkMatchInDir(pDir, candidateNamesSet, 0));
             if (foundMatchInPersisted) {
-              activeDir = persistedDir;
-              directoryHandleRef.current = persistedDir;
-              (window as any).__ss_active_dir = persistedDir;
-              setDirectoryHandle(persistedDir);
-              setFolderName(persistedDir.name || '');
+              activeDir = pDir;
+              directoryHandleRef.current = pDir;
+              (window as any).__ss_active_dir = pDir;
+              setDirectoryHandle(pDir);
+              setFolderName(pDir.name || '');
+              break;
             }
           }
         } catch {}

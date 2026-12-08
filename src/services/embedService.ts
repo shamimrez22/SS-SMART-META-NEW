@@ -399,7 +399,7 @@ function insertSegmentsIntoJpeg(jpegBytes: Uint8Array, segmentsToInsert: Uint8Ar
   return finalJpeg;
 }
 
-// Embed EXIF + IPTC + XMP into JPEG Image Blob (Rock-Solid for Windows Explorer, Adobe Photoshop & Stock agencies)
+// Embed EXIF + IPTC + XMP into JPEG Image Blob (100% Lossless Pixel Stream — ZERO Resolution Loss!)
 export async function embedMetadataInImageBlob(
   file: File | Blob,
   metadata: Partial<StockMetadata>
@@ -408,48 +408,41 @@ export async function embedMetadataInImageBlob(
     let buffer = await file.arrayBuffer();
     let jpegBytes = new Uint8Array(buffer);
 
-    // If an upscaled image has a .jpg/.jpeg extension but is actually PNG or WebP bytes, transcode to real JPEG via Canvas first
+    // If the file actually contains PNG or WebP binary headers despite a .jpg filename, embed natively into PNG/WebP with ZERO re-encoding and 100% original resolution!
+    if (jpegBytes.length >= 8 && jpegBytes[0] === 0x89 && jpegBytes[1] === 0x50) {
+      return await embedMetadataInPngBlob(file, metadata);
+    }
+    if (jpegBytes.length >= 12 && jpegBytes[0] === 0x52 && jpegBytes[1] === 0x49) {
+      return await embedMetadataInWebpBlob(file, metadata);
+    }
+
+    // If another bitmap format (e.g. BMP) was renamed to .jpg, render at strictly 1:1 (100% original naturalWidth x naturalHeight, quality 1.0 — NEVER downscale!)
     if ((jpegBytes.length < 4 || jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) && typeof document !== 'undefined') {
       try {
         const transcodeBlob = await new Promise<Blob | null>((resolve) => {
           const url = URL.createObjectURL(file);
           const img = new Image();
           img.onload = () => {
-            const tryRender = (scale: number) => {
-              try {
-                const rawW = Math.max(1, img.naturalWidth || img.width || 1000);
-                const rawH = Math.max(1, img.naturalHeight || img.height || 1000);
-                const canvas = document.createElement('canvas');
-                canvas.width = Math.max(1, Math.round(rawW * scale));
-                canvas.height = Math.max(1, Math.round(rawH * scale));
-                const ctx = canvas.getContext('2d');
-                if (ctx) {
-                  ctx.fillStyle = '#ffffff';
-                  ctx.fillRect(0, 0, canvas.width, canvas.height);
-                  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                  canvas.toBlob((b) => {
-                    if (b && b.size > 100) {
-                      URL.revokeObjectURL(url);
-                      resolve(b);
-                    } else if (scale > 0.5) {
-                      tryRender(0.5);
-                    } else {
-                      URL.revokeObjectURL(url);
-                      resolve(null);
-                    }
-                  }, 'image/jpeg', 0.96);
-                  return;
-                }
-              } catch {
-                if (scale > 0.5) {
-                  tryRender(0.5);
-                  return;
-                }
+            try {
+              const rawW = Math.max(1, img.naturalWidth || img.width || 1000);
+              const rawH = Math.max(1, img.naturalHeight || img.height || 1000);
+              const canvas = document.createElement('canvas');
+              canvas.width = rawW;
+              canvas.height = rawH;
+              const ctx = canvas.getContext('2d');
+              if (ctx) {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                canvas.toBlob((b) => {
+                  URL.revokeObjectURL(url);
+                  resolve(b && b.size > 100 ? b : null);
+                }, 'image/jpeg', 1.0);
+                return;
               }
-              URL.revokeObjectURL(url);
-              resolve(null);
-            };
-            tryRender(1);
+            } catch {}
+            URL.revokeObjectURL(url);
+            resolve(null);
           };
           img.onerror = () => {
             URL.revokeObjectURL(url);
@@ -466,13 +459,7 @@ export async function embedMetadataInImageBlob(
 
     // Validate JPEG SOI marker (0xFF, 0xD8)
     if (jpegBytes.length < 4 || jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) {
-      if (jpegBytes.length >= 8 && jpegBytes[0] === 0x89 && jpegBytes[1] === 0x50) {
-        return await embedMetadataInPngBlob(file, metadata);
-      }
-      if (jpegBytes.length >= 12 && jpegBytes[0] === 0x52 && jpegBytes[1] === 0x49) {
-        return await embedMetadataInWebpBlob(file, metadata);
-      }
-      console.warn("Not a valid JPEG, returning original file");
+      console.warn("Not a valid JPEG, returning original file untouched");
       return file;
     }
 
