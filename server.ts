@@ -2495,6 +2495,136 @@ Return ONLY a JSON object:
     }
   });
 
+  // Generate 32x32 32-bit RGBA Windows .ICO binary for /favicon.ico and Desktop .EXE
+  const buildServerIcoBuffer = (): Buffer => {
+    const width = 32;
+    const height = 32;
+    const xorSize = width * height * 4;
+    const andSize = (width * height) / 8;
+    const bihSize = 40;
+    const imageSize = bihSize + xorSize + andSize;
+    const totalSize = 6 + 16 + imageSize;
+    const buf = Buffer.alloc(totalSize);
+
+    buf.writeUInt16LE(0, 0);
+    buf.writeUInt16LE(1, 2);
+    buf.writeUInt16LE(1, 4);
+
+    buf[6] = width;
+    buf[7] = height;
+    buf[8] = 0;
+    buf[9] = 0;
+    buf.writeUInt16LE(1, 10);
+    buf.writeUInt16LE(32, 12);
+    buf.writeUInt32LE(imageSize, 14);
+    buf.writeUInt32LE(22, 18);
+
+    buf.writeUInt32LE(bihSize, 22);
+    buf.writeInt32LE(width, 26);
+    buf.writeInt32LE(height * 2, 30);
+    buf.writeUInt16LE(1, 34);
+    buf.writeUInt16LE(32, 36);
+    buf.writeUInt32LE(0, 38);
+    buf.writeUInt32LE(xorSize + andSize, 42);
+
+    const isSChar = (cx: number, cy: number): boolean => {
+      if (cy < 0 || cy > 15 || cx < 0 || cx > 8) return false;
+      if (cy >= 0 && cy <= 2 && cx >= 1 && cx <= 8) return true;
+      if (cy >= 6 && cy <= 8 && cx >= 1 && cx <= 7) return true;
+      if (cy >= 13 && cy <= 15 && cx >= 0 && cx <= 7) return true;
+      if (cy >= 1 && cy <= 7 && cx >= 0 && cx <= 2) return true;
+      if (cy >= 7 && cy <= 14 && cx >= 6 && cx <= 8) return true;
+      return false;
+    };
+
+    let offset = 62;
+    for (let yBottom = 0; yBottom < height; yBottom++) {
+      const yTop = height - 1 - yBottom;
+      for (let x = 0; x < width; x++) {
+        const dx = Math.min(x, width - 1 - x);
+        const dy = Math.min(yTop, height - 1 - yTop);
+        let r = 7, g = 21, b = 43, a = 255;
+        if (dx + dy < 3) {
+          r = 0; g = 0; b = 0; a = 0;
+        } else if (x <= 1 || x >= width - 2 || yTop <= 1 || yTop >= height - 2 || dx + dy === 3) {
+          r = 16; g = 185; b = 129; a = 255;
+        } else if (x === 2 || x === width - 3 || yTop === 2 || yTop === height - 3) {
+          r = 56; g = 189; b = 248; a = 255;
+        } else if (isSChar(x - 6, yTop - 8)) {
+          r = 56; g = 189; b = 248; a = 255;
+        } else if (isSChar(x - 17, yTop - 8)) {
+          r = 52; g = 211; b = 153; a = 255;
+        }
+        buf[offset++] = b;
+        buf[offset++] = g;
+        buf[offset++] = r;
+        buf[offset++] = a;
+      }
+    }
+    return buf;
+  };
+
+  const serverIcoBuf = buildServerIcoBuffer();
+  try {
+    const publicDir = path.join(process.cwd(), "public");
+    if (!fs.existsSync(publicDir)) fs.mkdirSync(publicDir, { recursive: true });
+    fs.writeFileSync(path.join(publicDir, "favicon.ico"), serverIcoBuf);
+  } catch {}
+
+  app.get("/favicon.ico", (_req, res) => {
+    res.setHeader("Content-Type", "image/x-icon");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.send(serverIcoBuf);
+  });
+
+  // Endpoint providing the compiled production UI bundle for the Standalone Windows Desktop .EXE Installer
+  app.get("/api/desktop-ui-bundle", async (_req, res) => {
+    try {
+      const distDir = path.join(process.cwd(), "dist");
+      const files: Array<{ path: string; base64: string }> = [];
+
+      const indexHtmlPath = path.join(distDir, "index.html");
+      if (fs.existsSync(indexHtmlPath)) {
+        const htmlBuf = await fs.promises.readFile(indexHtmlPath);
+        files.push({ path: "index.html", base64: htmlBuf.toString("base64") });
+      }
+
+      const assetsDir = path.join(distDir, "assets");
+      if (fs.existsSync(assetsDir)) {
+        const entries = await fs.promises.readdir(assetsDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (entry.isFile() && (entry.name.endsWith(".js") || entry.name.endsWith(".css"))) {
+            const fullPath = path.join(assetsDir, entry.name);
+            const fileBuf = await fs.promises.readFile(fullPath);
+            files.push({ path: `assets/${entry.name}`, base64: fileBuf.toString("base64") });
+          }
+        }
+      }
+
+      // Include current user-settings.json (API keys & preferences) so Desktop App works out of the box
+      if (fs.existsSync(USER_SETTINGS_FILE)) {
+        try {
+          const raw = await fs.promises.readFile(USER_SETTINGS_FILE, "utf-8");
+          const parsed = JSON.parse(raw);
+          const payload = {
+            success: true,
+            settings: parsed.settings || parsed || null,
+            apiConfig: parsed.apiConfig || null,
+            activeKey: parsed.activeKey || null
+          };
+          files.push({
+            path: "user-settings.json",
+            base64: Buffer.from(JSON.stringify(payload), "utf-8").toString("base64")
+          });
+        } catch {}
+      }
+
+      return res.json({ success: true, files });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: e?.message || "Failed to load desktop UI bundle" });
+    }
+  });
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
