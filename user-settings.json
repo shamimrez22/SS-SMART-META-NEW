@@ -25,7 +25,7 @@
   "minKeywords": 35,
   "maxKeywords": 43,
   "titleChoice": 1,
-  "metadataFor": "video",
+  "metadataFor": "all",
   "keywordStyle": "double",
   "singleWordKeywords": false,
   "silhouette": false,

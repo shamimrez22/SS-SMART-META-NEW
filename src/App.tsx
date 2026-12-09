@@ -1409,6 +1409,7 @@ export default function App() {
   const [directoryHandle, setDirectoryHandle] = useState<any>(null);
   const directoryHandleRef = useRef<any>(null);
   const grantedDirHandlesRef = useRef<any[]>([]);
+  const localFileMoveSupportedRef = useRef<boolean | null>(null);
   const activeBlobUrlsRef = useRef<Record<string, string[]>>({});
   const [folderName, setFolderName] = useState<string>('');
 
@@ -2002,14 +2003,78 @@ export default function App() {
 
   // Ensures that files selected via SELECT FILE also have folder rename capability on standard Chrome/Edge
   // where FileSystemFileHandle.move() throws NotSupportedError on local disk files.
+  // CRITICAL: When showDirectoryPicker is needed, it MUST be the VERY FIRST await in the click handler so
+  // Chrome's transient user activation (navigator.userActivation.isActive) is never consumed or expired!
   const ensureRenamePermissionOnClick = async (dirHandle: any, items: StockMetadata[], forceRenameWanted: boolean = false): Promise<any> => {
-    await requestReadWriteOnHandles(dirHandle, items);
     const renameWanted = forceRenameWanted || (settingsRef.current.autoSyncFilenameWithTitle !== false);
-    if (!renameWanted || isInIframeSafe() || typeof window === 'undefined') {
-      return dirHandle;
+    const inIframe = isInIframeSafe();
+
+    // 1. Synchronous check BEFORE ANY await: find if any item has a standalone FileSystemFileHandle without a parentDirHandle
+    let standaloneHandle: any = null;
+    if (renameWanted && !inIframe && typeof window !== 'undefined') {
+      const scanList = (items && items.length > 0) ? items : filesRef.current;
+      for (const item of scanList) {
+        const actualObj = fileObjectsRef.current[item.id] || fileObjects[item.id];
+        const pDir = (item as any).parentDirHandle || (actualObj as any)?.parentDirHandle;
+        if (pDir) continue;
+        const h = item.handle || fileHandlesRef.current[item.id] || (actualObj as any)?.handle;
+        if (h) {
+          standaloneHandle = h;
+          break;
+        }
+      }
+    }
+
+    const activeTopDir =
+      dirHandle ||
+      directoryHandleRef.current ||
+      directoryHandle ||
+      (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
+
+    // 2. If a standalone SELECT FILE handle has no attached parentDirHandle and no activeTopDir is connected,
+    // and standard Chrome does not support local fileHandle.move(), invoke showDirectoryPicker on the VERY FIRST await!
+    if (
+      standaloneHandle &&
+      !activeTopDir &&
+      localFileMoveSupportedRef.current !== true &&
+      !inIframe &&
+      typeof window !== 'undefined' &&
+      'showDirectoryPicker' in window
+    ) {
+      try {
+        const pickedParentDir = await (window as any).showDirectoryPicker({
+          mode: 'readwrite',
+          startIn: standaloneHandle
+        });
+        if (pickedParentDir) {
+          directoryHandleRef.current = pickedParentDir;
+          (window as any).__ss_active_dir = pickedParentDir;
+          setDirectoryHandle(pickedParentDir);
+          setFolderName(pickedParentDir.name || '');
+          saveDirHandleToIdb(pickedParentDir);
+          const allTargetItems = Array.from(new Set([...(items || []), ...filesRef.current]));
+          for (const it of allTargetItems) {
+            if (!(it as any).parentDirHandle) {
+              (it as any).parentDirHandle = pickedParentDir;
+            }
+            const fObj = fileObjectsRef.current[it.id];
+            if (fObj && !(fObj as any).parentDirHandle) {
+              (fObj as any).parentDirHandle = pickedParentDir;
+            }
+          }
+          return pickedParentDir;
+        }
+      } catch {}
+    }
+
+    // 3. Now verify/request readwrite permission on existing handles
+    await requestReadWriteOnHandles(activeTopDir || dirHandle, items);
+    if (!renameWanted || inIframe || typeof window === 'undefined') {
+      return activeTopDir || dirHandle;
     }
 
     const knownDirs = Array.from(new Set([
+      activeTopDir,
       dirHandle,
       directoryHandleRef.current,
       directoryHandle,
@@ -2017,8 +2082,6 @@ export default function App() {
       ...grantedDirHandlesRef.current
     ].filter(Boolean)));
 
-    // Check if any item has a standalone FileSystemFileHandle (from SELECT FILE) without a resolved parentDirHandle
-    let standaloneHandle: any = null;
     for (const item of items) {
       const actualObj = fileObjectsRef.current[item.id] || fileObjects[item.id];
       const pDir = (item as any).parentDirHandle || (actualObj as any)?.parentDirHandle;
@@ -2026,7 +2089,6 @@ export default function App() {
       const h = item.handle || fileHandlesRef.current[item.id] || (actualObj as any)?.handle;
       if (!h) continue;
 
-      // Check if h already exists inside any knownDirs
       let matchedDir: any = null;
       const tryNames = Array.from(new Set([
         h.name,
@@ -2074,66 +2136,10 @@ export default function App() {
       if (matchedDir) {
         (item as any).parentDirHandle = matchedDir;
         if (actualObj) (actualObj as any).parentDirHandle = matchedDir;
-        continue;
-      }
-
-      if (!standaloneHandle) {
-        standaloneHandle = h;
       }
     }
 
-    if (!standaloneHandle) {
-      return dirHandle || directoryHandleRef.current;
-    }
-
-    // Test if this browser natively supports atomic FileSystemFileHandle.move() on local files
-    let canMoveNatively = false;
-    if (typeof (standaloneHandle as any).move === 'function') {
-      try {
-        await (standaloneHandle as any).move(standaloneHandle.name);
-        canMoveNatively = true;
-      } catch (mvErr: any) {
-        const errName = String(mvErr?.name || '');
-        const errMsg = String(mvErr?.message || '').toLowerCase();
-        if (errName !== 'NotSupportedError' && !errMsg.includes('not supported')) {
-          canMoveNatively = true;
-        }
-      }
-    }
-
-    if (canMoveNatively) {
-      return dirHandle || directoryHandleRef.current;
-    }
-
-    // Standard Chrome without --enable-experimental-web-platform-features throws NotSupportedError on fileHandle.move()
-    // and requires the parent folder handle to rename on disk. Open showDirectoryPicker starting right inside standaloneHandle's folder!
-    if ('showDirectoryPicker' in window) {
-      try {
-        const pickedParentDir = await (window as any).showDirectoryPicker({
-          mode: 'readwrite',
-          startIn: standaloneHandle
-        });
-        if (pickedParentDir) {
-          directoryHandleRef.current = pickedParentDir;
-          (window as any).__ss_active_dir = pickedParentDir;
-          setDirectoryHandle(pickedParentDir);
-          setFolderName(pickedParentDir.name || '');
-          saveDirHandleToIdb(pickedParentDir);
-          for (const it of items) {
-            if (!(it as any).parentDirHandle) {
-              (it as any).parentDirHandle = pickedParentDir;
-            }
-            const fObj = fileObjectsRef.current[it.id];
-            if (fObj && !(fObj as any).parentDirHandle) {
-              (fObj as any).parentDirHandle = pickedParentDir;
-            }
-          }
-          return pickedParentDir;
-        }
-      } catch {}
-    }
-
-    return dirHandle || directoryHandleRef.current;
+    return activeTopDir || dirHandle || directoryHandleRef.current;
   };
 
   const handleDirectorySelect = async (autoEmbedAfter?: 'image' | 'video' | 'eps' | 'all' | any) => {
@@ -2414,6 +2420,21 @@ export default function App() {
         } catch {
           userDeclinedFilePerm = true;
           break;
+        }
+      }
+
+      // Probe whether this browser natively supports FileSystemFileHandle.move() on local disk files
+      // (true in Desktop EXE with --enable-experimental-web-platform-features; false in standard Chrome where NotSupportedError is thrown)
+      if (localFileMoveSupportedRef.current === null && fileHandles[0]) {
+        if (typeof (fileHandles[0] as any).move === 'function') {
+          try {
+            await (fileHandles[0] as any).move(fileHandles[0].name);
+            localFileMoveSupportedRef.current = true;
+          } catch {
+            localFileMoveSupportedRef.current = false;
+          }
+        } else {
+          localFileMoveSupportedRef.current = false;
         }
       }
 
@@ -3013,11 +3034,16 @@ export default function App() {
                   dirCursor = await dirCursor.getDirectoryHandle(relParts[p]);
                 }
                 const exactName = relParts[relParts.length - 1];
-                let childHandle = handle;
-                try {
-                  childHandle = await dirCursor.getFileHandle(exactName);
-                } catch {}
-                return { parentDir: dirCursor, diskName: exactName, dirFileHandle: childHandle };
+                const tryInSub = Array.from(new Set([exactName, ...altNames].filter(Boolean)));
+                for (const candNm of tryInSub) {
+                  try {
+                    const childHandle = await dirCursor.getFileHandle(candNm);
+                    if (childHandle) {
+                      return { parentDir: dirCursor, diskName: childHandle.name || candNm, dirFileHandle: childHandle };
+                    }
+                  } catch {}
+                }
+                return { parentDir: dirCursor, diskName: exactName, dirFileHandle: handle };
               }
             } catch {}
           }
@@ -3166,12 +3192,105 @@ export default function App() {
           return { written: false, renamed: false, finalHandle: activeHandle, finalName: actualOldName, verifiedParentDir: parentDir };
         }
 
-        // PATH 2: Try atomic FileSystemFileHandle.move(desiredName) FIRST (before createWritable)
         const moveCandidates = Array.from(new Set([dirFileHandle, handle].filter(Boolean)));
+
+        // PATH 2 (Primary when parentDir is available): Verified parent directory replace-in-place using pure RAM bytes
+        // Works 100% reliably on ALL Windows Chrome/Edge versions (including published web URLs without experimental flags)
+        // and avoids acquiring failed .move() locks on actualOldName prior to removeEntry!
+        if (parentDir && typeof parentDir.getFileHandle === 'function') {
+          let createdNewFile = false;
+          try {
+            let desiredAlreadyExisted = false;
+            try {
+              await parentDir.getFileHandle(desiredName);
+              desiredAlreadyExisted = true;
+            } catch {}
+
+            const newHandle = await parentDir.getFileHandle(desiredName, { create: true });
+            if (newHandle && typeof newHandle.createWritable === 'function') {
+              const w = await newHandle.createWritable({ keepExistingData: false });
+              await w.write(rawBytes);
+              await w.close();
+              createdNewFile = !desiredAlreadyExisted;
+
+              // Delete the old file entry cleanly without calling getFileHandle(oldNm) inside the loop
+              const oldNamesToTry = Array.from(
+                new Set([actualOldName, currentName, handle?.name, dirFileHandle?.name].filter(Boolean) as string[])
+              ).filter(nm => nm.toLowerCase() !== desiredName.toLowerCase());
+
+              let oldRemoved = oldNamesToTry.length === 0;
+              for (let attempt = 0; attempt < 15 && !oldRemoved; attempt++) {
+                let removedPrimary = false;
+                for (const oldNm of oldNamesToTry) {
+                  try {
+                    await parentDir.removeEntry(oldNm);
+                    if (oldNm.toLowerCase() === actualOldName.toLowerCase()) {
+                      removedPrimary = true;
+                    }
+                  } catch (rmErr: any) {
+                    const rmName = String(rmErr?.name || '');
+                    if (rmName === 'NotFoundError' && oldNm.toLowerCase() === actualOldName.toLowerCase()) {
+                      removedPrimary = true;
+                    }
+                  }
+                }
+                if (removedPrimary) {
+                  oldRemoved = true;
+                  break;
+                }
+                for (const rmH of moveCandidates) {
+                  if (typeof (rmH as any).remove === 'function') {
+                    try {
+                      await (rmH as any).remove();
+                      oldRemoved = true;
+                      break;
+                    } catch {}
+                  }
+                }
+                if (oldRemoved) break;
+                await new Promise(r => setTimeout(r, 90));
+              }
+
+              if (oldRemoved) {
+                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName, verifiedParentDir: parentDir };
+              }
+
+              await new Promise(r => setTimeout(r, 350));
+              for (const oldNm of oldNamesToTry) {
+                try {
+                  await parentDir.removeEntry(oldNm);
+                  oldRemoved = true;
+                } catch (rmErr2: any) {
+                  if (String(rmErr2?.name || '') === 'NotFoundError' && oldNm.toLowerCase() === actualOldName.toLowerCase()) {
+                    oldRemoved = true;
+                  }
+                }
+              }
+              if (oldRemoved) {
+                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName, verifiedParentDir: parentDir };
+              }
+
+              if (createdNewFile) {
+                try {
+                  await parentDir.removeEntry(desiredName);
+                } catch {}
+              }
+            }
+          } catch (dirReplaceErr) {
+            if (createdNewFile) {
+              try {
+                await parentDir.removeEntry(desiredName);
+              } catch {}
+            }
+            console.warn("Directory replace fallback to direct main-file write:", dirReplaceErr);
+          }
+        }
+
+        // PATH 3: Try atomic FileSystemFileHandle.move(desiredName) (works in Desktop EXE or when experimental flag is enabled)
         for (const mh of moveCandidates) {
           if (typeof (mh as any).move !== 'function') continue;
           let movedAtomically = false;
-          for (let moveAttempt = 0; moveAttempt < 3; moveAttempt++) {
+          for (let moveAttempt = 0; moveAttempt < 2; moveAttempt++) {
             try {
               await (mh as any).move(desiredName);
               movedAtomically = true;
@@ -3187,7 +3306,6 @@ export default function App() {
               const errName = String(mvErr1?.name || '');
               const errMsg = String(mvErr1?.message || '').toLowerCase();
               if (errName === 'NotSupportedError' || errMsg.includes('not supported')) {
-                // Standard Chrome without experimental flag does not support fileHandle.move() on local disk -> go straight to PATH 3
                 break;
               }
             }
@@ -3219,96 +3337,6 @@ export default function App() {
               }
             }
             return { written: writtenAfterMove, renamed: true, finalHandle: writableHandle, finalName: desiredName, verifiedParentDir: parentDir };
-          }
-        }
-
-        // PATH 3: Verified parent directory replace-in-place using pure RAM bytes (ZERO kFile lock on actualOldName!)
-        // Works 100% reliably on ALL Windows Chrome/Edge versions!
-        if (parentDir && typeof parentDir.getFileHandle === 'function') {
-          let createdNewFile = false;
-          try {
-            let desiredAlreadyExisted = false;
-            try {
-              await parentDir.getFileHandle(desiredName);
-              desiredAlreadyExisted = true;
-            } catch {}
-
-            const newHandle = await parentDir.getFileHandle(desiredName, { create: true });
-            if (newHandle && typeof newHandle.createWritable === 'function') {
-              const w = await newHandle.createWritable({ keepExistingData: false });
-              await w.write(rawBytes);
-              await w.close();
-              createdNewFile = !desiredAlreadyExisted;
-
-              // Delete the old file entry cleanly
-              const oldNamesToTry = Array.from(
-                new Set([actualOldName, currentName, handle?.name, dirFileHandle?.name].filter(Boolean) as string[])
-              ).filter(nm => nm.toLowerCase() !== desiredName.toLowerCase());
-
-              let oldRemoved = oldNamesToTry.length === 0;
-              for (let attempt = 0; attempt < 15 && !oldRemoved; attempt++) {
-                let anyStillPresent = false;
-                for (const oldNm of oldNamesToTry) {
-                  try {
-                    await parentDir.removeEntry(oldNm);
-                  } catch (rmErr: any) {
-                    const rmName = String(rmErr?.name || '');
-                    if (rmName !== 'NotFoundError') {
-                      // Check if oldNm actually exists in parentDir
-                      try {
-                        await parentDir.getFileHandle(oldNm);
-                        anyStillPresent = true;
-                      } catch {}
-                    }
-                  }
-                }
-                if (!anyStillPresent) {
-                  oldRemoved = true;
-                  break;
-                }
-                for (const rmH of moveCandidates) {
-                  if (typeof (rmH as any).remove === 'function') {
-                    try {
-                      await (rmH as any).remove();
-                      oldRemoved = true;
-                      break;
-                    } catch {}
-                  }
-                }
-                if (oldRemoved) break;
-                await new Promise(r => setTimeout(r, 100));
-              }
-
-              if (oldRemoved) {
-                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName, verifiedParentDir: parentDir };
-              }
-
-              // If an external antivirus/indexer temporarily held oldNm, schedule background cleanup retries
-              // and still return the newly created renamed file handle if rollback isn't needed, OR retry removeEntry after 400ms
-              await new Promise(r => setTimeout(r, 350));
-              for (const oldNm of oldNamesToTry) {
-                try {
-                  await parentDir.removeEntry(oldNm);
-                  oldRemoved = true;
-                } catch {}
-              }
-              if (oldRemoved) {
-                return { written: true, renamed: true, finalHandle: newHandle, finalName: desiredName, verifiedParentDir: parentDir };
-              }
-
-              if (createdNewFile) {
-                try {
-                  await parentDir.removeEntry(desiredName);
-                } catch {}
-              }
-            }
-          } catch (dirReplaceErr) {
-            if (createdNewFile) {
-              try {
-                await parentDir.removeEntry(desiredName);
-              } catch {}
-            }
-            console.warn("Directory replace fallback to direct main-file write:", dirReplaceErr);
           }
         }
 
@@ -3360,8 +3388,10 @@ export default function App() {
         }
         if (mainWriteRes.written) {
           (fileMetadata as any).currentDiskFilename = mainWriteRes.finalName;
-          // Always keep targetFilename synchronized with the actual on-disk filename when written in place
-          targetFilename = mainWriteRes.finalName;
+          // Only overwrite targetFilename with mainWriteRes.finalName when rename succeeded on disk (or when Auto Rename is disabled)
+          if (mainWriteRes.renamed || !allowRename) {
+            targetFilename = mainWriteRes.finalName;
+          }
         }
 
         // STAGE D (FREEPIK VECTOR / PSD + PREVIEW JPG PAIR SYNC — ZERO DUPLICATE):
@@ -3678,49 +3708,67 @@ export default function App() {
   };
 
   const renameAllByTitle = async () => {
-    pushUndoSnapshot(`Bulk Rename ${mode.toUpperCase()} by Title`, filesRef.current);
-    let count = 0;
-    const isVector = (f: StockMetadata) => {
-      const ext = (f.fileType || f.filename.split('.').pop() || '').toLowerCase();
-      return ['eps', 'ai', 'svg'].includes(ext) || f.fileType === 'vector';
-    };
-    const isVideo = (f: StockMetadata) => {
-      const ext = (f.fileType || f.filename.split('.').pop() || '').toLowerCase();
-      return ['mp4', 'mov', 'avi', 'mkv', 'webm', 'm4v', 'wmv'].includes(ext) || f.fileType === 'video';
-    };
-    const targetModeFiles = filesRef.current.filter(f => {
-      if (mode === 'all') return true;
-      if (mode === 'vector') return isVector(f);
-      if (mode === 'video') return isVideo(f);
-      return !isVector(f) && !isVideo(f);
-    });
+    settingsRef.current = { ...settingsRef.current, autoSyncFilenameWithTitle: true };
+    const allFilesNow = filesRef.current.length > 0 ? filesRef.current : files;
 
-    let inPlaceRenamed = 0;
+    // 1. FIRST (before any other await!), ensure folder rename permission while user click gesture is 100% active!
     let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null);
-    activeDir = await ensureRenamePermissionOnClick(activeDir, targetModeFiles, true);
+    activeDir = await ensureRenamePermissionOnClick(activeDir, allFilesNow, true);
 
-    for (const f of targetModeFiles) {
+    pushUndoSnapshot(`Bulk Rename ${mode.toUpperCase()} by Title`, allFilesNow);
+
+    // 2. Immediately update UI filenames for all files that already have a title so the table updates in 0ms
+    const usedNamesLower = new Set<string>();
+    const desiredNameById: Record<string, string> = {};
+    const fmtToUse = settingsRef.current.filenameFormat || 'exact_title';
+
+    for (const f of allFilesNow) {
       const titleToUse = (f.title && f.title.trim()) ? f.title.trim() : '';
       if (!titleToUse) {
-        // Only rename files that have an AI-generated title
+        usedNamesLower.add((f.filename || '').toLowerCase());
         continue;
       }
-      const newName = sanitizeStockFilename(titleToUse, f.originalFilename || f.filename, f.fileType || 'jpg', settings.filenameFormat || 'exact_title');
-      if (newName) {
-        count++;
-        const res = await saveMetadataToLocalFile(f.id, { filename: newName, title: titleToUse }, activeDir, false, true);
-        if (res && res.writtenInPlace) {
-          inPlaceRenamed++;
-        }
+      let candidateName = sanitizeStockFilename(titleToUse, f.originalFilename || f.filename, f.fileType || 'jpg', fmtToUse);
+      const extMatch = candidateName.match(/(\.[^/.]+)$/);
+      const extPart = extMatch ? extMatch[1] : `.${f.fileType || 'jpg'}`;
+      const stemPart = extMatch ? candidateName.slice(0, -extPart.length) : candidateName;
+      let collisionIdx = 2;
+      while (usedNamesLower.has(candidateName.toLowerCase())) {
+        candidateName = `${stemPart} ${collisionIdx}${extPart}`;
+        collisionIdx++;
       }
-      // Micro-yield to keep UI 60fps responsive during bulk rename
+      usedNamesLower.add(candidateName.toLowerCase());
+      desiredNameById[f.id] = candidateName;
+    }
+
+    const desiredIds = Object.keys(desiredNameById);
+    if (desiredIds.length > 0) {
+      const updatedImmediate = filesRef.current.map(f =>
+        desiredNameById[f.id] ? { ...f, filename: desiredNameById[f.id] } : f
+      );
+      filesRef.current = updatedImmediate;
+      setFiles(updatedImmediate);
+    }
+
+    // 3. Persist in-place rename and embedded metadata to disk for every titled file
+    let count = 0;
+    let inPlaceRenamed = 0;
+    for (const f of filesRef.current) {
+      const titleToUse = (f.title && f.title.trim()) ? f.title.trim() : '';
+      const newName = desiredNameById[f.id];
+      if (!titleToUse || !newName) continue;
+      count++;
+      const res = await saveMetadataToLocalFile(f.id, { filename: newName, title: titleToUse }, activeDir, false, true);
+      if (res && res.writtenInPlace) {
+        inPlaceRenamed++;
+      }
       await new Promise(r => setTimeout(r, 8));
     }
 
     if (inPlaceRenamed > 0) {
       showNotification(`🎉 ${inPlaceRenamed}টি ফাইলের নাম সরাসরি আপনার ফোল্ডারে রিনেম ও মেটাডাটা আপডেট সম্পন্ন হয়েছে!`, 'success');
     } else if (count > 0) {
-      showNotification(`✓ ${count}টি ফাইলের নাম টাইটেল অনুযায়ী রিনেম হয়েছে! সরাসরি ফোল্ডারে সেভ করতে 'SELECT FOLDER' কানেক্ট করুন অথবা 'All Embed' এ ক্লিক করুন। (Undo করতে Ctrl+Z চাপুন)`, 'success');
+      showNotification(`✓ ${count}টি ফাইলের নাম টাইটেল অনুযায়ী রিনেম হয়েছে!`, 'success');
     } else {
       showNotification("কোনো ফাইলের টাইটেল পাওয়া যায়নি। প্রথমে 'Start' ক্লিক করে টাইটেল তৈরি করুন।", 'info');
     }
@@ -4922,8 +4970,13 @@ export default function App() {
     let activeDir = directoryHandleRef.current || directoryHandle || (typeof window !== 'undefined' ? (window as any).__ss_active_dir : null) || getAnyParentDir(candidateFiles);
     let anyFileHandle = getAnyFileHandle(candidateFiles);
 
-    // Always check IndexedDB for all previously connected folder handles whenever activeDir is missing
-    // (EVEN IF files were uploaded via SELECT FILE or Drag-Drop!), so disk renaming works silently with zero extra picker!
+    // CRITICAL: Run ensureRenamePermissionOnClick BEFORE any async IndexedDB lookup so that if showDirectoryPicker
+    // is needed for a SELECT FILE handle, Chrome's transient user gesture is 100% active on the first await!
+    if (activeDir || anyFileHandle) {
+      activeDir = await ensureRenamePermissionOnClick(activeDir, candidateFiles);
+    }
+
+    // Also check IndexedDB for previously connected folder handles if activeDir is still missing
     if (!activeDir && !isInIframeSafe()) {
       const persistedDir = await loadDirHandleFromIdb();
       const allCandidateDirs = Array.from(new Set([persistedDir, ...grantedDirHandlesRef.current].filter(Boolean)));
@@ -4990,11 +5043,6 @@ export default function App() {
           }
         } catch {}
       }
-    }
-
-    // Ensure readwrite + folder rename permission is active on connected handles during this click gesture.
-    if (activeDir || anyFileHandle) {
-      activeDir = await ensureRenamePermissionOnClick(activeDir, candidateFiles);
     }
 
     setEmbedPopup({
@@ -5625,9 +5673,8 @@ export default function App() {
             const entryName = entry.name || '';
             if (!isSupportedStockAssetFilename(entryName)) continue;
             try {
-              const df = await entry.getFile();
-              (df as any).handle = entry;
-              (df as any).parentDirHandle = dirH;
+              const rawDf = await entry.getFile();
+              const df = await detachFileToRam(rawDf, entry, dirH);
               handlesMap[df.name] = entry;
               handlesMap[df.name.toLowerCase()] = entry;
               droppedDirFiles.push(df);

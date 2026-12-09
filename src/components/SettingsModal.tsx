@@ -409,7 +409,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <input
                     type="checkbox"
                     checked={settings.autoSyncFilenameWithTitle !== false}
-                    onChange={(e) => setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: e.target.checked }))}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: checked }));
+                      if (checked) {
+                        try { renameAllByTitle(); } catch {}
+                      }
+                    }}
                     className="w-4 h-4 rounded accent-emerald-500 cursor-pointer shrink-0"
                   />
                   <div>
@@ -1528,7 +1534,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                       <button 
                         type="button"
-                        onClick={() => setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: prev.autoSyncFilenameWithTitle === false ? true : false }))}
+                        onClick={() => {
+                          const nextVal = settings.autoSyncFilenameWithTitle === false ? true : false;
+                          setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: nextVal }));
+                          if (nextVal) {
+                            try { renameAllByTitle(); } catch {}
+                          }
+                        }}
                         className={cn(
                           "w-10 h-5 rounded-full transition-all relative border border-border shrink-0 cursor-pointer",
                           settings.autoSyncFilenameWithTitle !== false ? "bg-primary border-primary" : "bg-muted"

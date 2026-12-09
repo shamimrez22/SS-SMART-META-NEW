@@ -474,6 +474,8 @@ const TableRow = React.memo<TableRowProps>(({
   if (prev.file === next.file) return true;
   return (
     prev.file.id === next.file.id &&
+    prev.file.filename === next.file.filename &&
+    (prev.file as any).currentDiskFilename === (next.file as any).currentDiskFilename &&
     prev.file.status === next.file.status &&
     prev.file.title === next.file.title &&
     prev.file.keywords === next.file.keywords &&
@@ -1254,11 +1256,9 @@ export const MetaMasterView: React.FC<MetaMasterViewProps> = ({
                   const checked = e.target.checked;
                   setSettings(prev => ({ ...prev, autoSyncFilenameWithTitle: checked }));
                   if (checked) {
-                    setTimeout(() => {
-                      try {
-                        renameAllByTitle();
-                      } catch {}
-                    }, 30);
+                    try {
+                      renameAllByTitle();
+                    } catch {}
                   } else {
                     setFiles(prev => prev.map(f => ({
                       ...f,
